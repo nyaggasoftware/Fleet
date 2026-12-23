@@ -21,7 +21,7 @@ From FleetDuo3, replace the example project name and paths with your own. Start 
     python3 fleet.py usage
     python3 fleet.py intelligence clips --off
 
-Each configuration replaces the previous one. Use only `--topic` for web research or only `--source` for code drafts. Add `--check` to let Gemini look for faults in each draft before Claude sees it. The status command shows recent attempts and cached content, which can contain private code. Disabling clears this project's cache. It cannot recall data already sent.
+Each configuration replaces the previous one. Topics set before research moved to DeepSeek stay paused until you run `--topic` again. Use only `--topic` for web research or only `--source` for code drafts. Add `--check` to let Gemini look for faults in each draft before Claude sees it. The status command shows recent attempts and cached content, which can contain private code. Disabling clears this project's cache. It cannot recall data already sent.
 
 * For research, DeepSeek receives only your public question and a fixed instruction, on discovery jobs, and searches the web itself. Fleet accepts only responses with HTTPS citation metadata and reuses them for seven days. Check sources before treating suggestions as evidence. No repository data is added to the search query.
 * DeepSeek receives the task brief, selected recent notes and outcomes, research if available, and excerpts from up to three explicitly listed tracked source files. List up to eight files in priority order. Only regular files up to 100 KB qualify. Excerpts are limited to 65 lines and 3,500 characters each. Credential detection is best effort. Never select sensitive files or put secrets into tasks.
