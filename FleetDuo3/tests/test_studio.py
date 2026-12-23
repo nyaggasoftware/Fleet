@@ -170,13 +170,18 @@ class Intelligence(t.Case):
         return 200,dict(choices=[dict(finish_reason='stop',message=dict(content='x = 42'))],usage=dict(total_tokens=123))
 
     def test_topic_chosen_for_google_waits_for_a_yes(self):
-        self.db.execute('delete from deepseek_topic')      # as after an upgrade
-        project,repo=self.db.execute('select * from projects').fetchone(),self.repo_path
-        def asked():
-            with patch.object(intelligence,'ask',return_value='') as ask:intelligence.prepare(self.db,project,dict(source='studio',title='t',body='b'),repo,1)
-            return [c.args[3] for c in ask.call_args_list]
-        self.assertNotIn('research',asked());self.assertIn('paused',self.cli('intelligence','p'))
-        self.cli('intelligence','p','--topic','public question');self.assertIn('research',asked())
+        project=self.db.execute('select * from projects').fetchone()
+        def hosts(**keys):
+            self.calls.clear();self.db.execute('delete from advice')
+            env={k:v for k,v in t.os.environ.items() if k not in ('GEMINI_API_KEY','DEEPSEEK_API_KEY')}
+            with patch.dict(t.os.environ,dict(env,**keys),clear=True),patch.object(intelligence,'post',side_effect=self.respond):
+                intelligence.prepare(self.db,project,dict(source='studio',title='t',body='b'),self.repo_path,1)
+            return [h for h,_ in self.calls]
+        both=dict(GEMINI_API_KEY='g',DEEPSEEK_API_KEY='d')
+        self.cli('intelligence','p','--topic','public question')
+        self.db.executescript('drop table deepseek_topic; drop table gemini_check');store.connect().close()      # a database from before the change
+        self.assertEqual((hosts(GEMINI_API_KEY='g'),hosts(**both)),([],[]));self.assertIn('paused',self.cli('intelligence','p'))
+        self.cli('intelligence','p','--topic','public question');self.assertEqual(hosts(**both),['api.deepseek.com'])
 
     def test_pipeline(self):
         def refine(db,j,repo,prompt):
