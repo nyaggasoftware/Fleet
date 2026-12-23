@@ -115,9 +115,8 @@ def most_calls(db, name):
     limit = store.get(db, 'max_calls_day')
     return CALLS_AFTER_DEEPSEEK if intelligence.routing(db, name)['implement'] and not 0 < limit < CALLS_AFTER_DEEPSEEK else CALLS_PER_JOB
 
-def resumes(db, task, last):
+def resumes(db, task):
     """Who answers a late Codex review: whoever wrote the change if this is its first correction, else the next model up."""
-    if last['note'].startswith(REDO['rejected']): return 'Claude'      # a person asked on the PR
     wrote = [r[0] for r in db.execute("select e.editor from edit_log e join jobs j on j.id=e.job where j.task=? and e.reason<>'planned' order by e.job,e.attempt", (task['id'],))]
     if not wrote or wrote[-1] not in route.LADDER: return 'Claude'
     return wrote[-1] if wrote.count(wrote[-1]) == 1 else route.above(wrote[-1])
@@ -157,21 +156,22 @@ def work(db, project, task, job, jid, repo_api, titles=()):
                          (task['id'], jid)).fetchall()
     others = [printable(r[0], 200) for r in db.execute(f"""select coalesce(nullif(j.title,''),t.title) from jobs j join tasks t on t.id=j.task
         where j.key=? and j.id<>? and j.status in {store.LIVE + ('published',)}""", (project['key'], jid))]
-    feedback, editor, attempt, most, late = '', None, 0, 2, None      # late: the job whose review came after it ended
+    person = any(h['note'].startswith(REDO['rejected']) for h in history)      # someone asked on a PR: Claude answers, even if the patch no longer fits
+    feedback, editor, attempt, most, late = '', None, 0, 2, False      # late: Codex answered after the job had ended
     while attempt < most:
         attempt += 1
         last = attempt == most
         checkpoint(db)
         studio.phase(db,jid,'revision' if attempt > 1 else 'update')
         said = carried(db, task, repo) if attempt == 1 else None
-        if said and said['status'] == 'revise': said, late, feedback, history = None, history[0], history[0]['note'], history[1:]
+        if said and said['status'] == 'revise': said, late, feedback, history = None, True, history[0]['note'], history[1:]
         reused, advice, reason = said, {}, ''
         if said: editor = 'carried patch'
         else:
             direct = intelligence.routing(db, project['name'])['implement']
             if attempt == 1:
                 level = route.difficulty(task, len(history))
-                writer = 'Claude' if not direct else resumes(db, task, late) if late else route.choose(db, jid, level)
+                writer = 'Claude' if person or not direct else resumes(db, task) if late else route.choose(db, jid, level)
             elif attempt == 2 and not late: writer = editor if editor in route.LADDER else 'Claude'      # whoever wrote it gets one correction
             else: writer = route.above(editor)
             if attempt == 1 and not late and writer != 'Claude' and most_calls(db, project['name']) > CALLS_PER_JOB: most = 3
@@ -192,7 +192,7 @@ def work(db, project, task, job, jid, repo_api, titles=()):
                 if said: editor = writer
                 else: reason = f'{writer}: {why}'; writer = 'Claude' if clash else route.above(writer); advice.pop('draft', None)
             if not said:
-                if not (reason or feedback):
+                if not (reason or feedback or person):
                     studio.phase(db,jid,'brief')
                     advice = intelligence.prepare(db, project, task, repo, jid)
                     checkpoint(db)

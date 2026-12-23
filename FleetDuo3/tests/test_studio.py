@@ -345,8 +345,14 @@ class Intelligence(t.Case):
         asked=run([self.replacement(1,2)]);self.assertEqual([m for m,_ in asked],['deepseek-flash'])
         self.assertIn('End.',asked[0][1]);self.assertIn('turned down',asked[0][1]);late()
         self.assertEqual([m for m,_ in run([self.replacement(2,3)])],['deepseek-v4-pro'])      # one correction was enough
-        self.db.execute('update jobs set note=? where id=?',(pipeline.REDO['rejected']+'x',self.job()['id']))
-        self.assertEqual(pipeline.resumes(self.db,self.task(),self.job()),'Claude')
+
+    def test_a_persons_request_goes_to_claude_even_without_the_patch(self):
+        for patch_left in (True,False):
+            self.setUp();self.run_with([self.replacement(0,1)],[(True,'')],['APPROVE'])
+            self.db.execute("update jobs set status='rejected',note=?",(pipeline.REDO['rejected']+'Private wish',));self.db.execute("update tasks set status='queued',next_at=0")
+            self.db.execute('update carry set ready=2' if patch_left else 'delete from carry')
+            asked,edits,log=self.run_with([],[(True,'')],['APPROVE'],['x = 3\n'])
+            self.assertEqual((asked,len(edits),log),([],1,[(1,'Claude')]));self.assertIn('Private wish',edits[0])
 
     def test_other_peoples_pr_titles_never_reach_deepseek(self):
         self.cli('intelligence','p','--source','app.py','--implement');asked=[]
