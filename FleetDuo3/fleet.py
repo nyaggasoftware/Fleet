@@ -87,7 +87,7 @@ def ago(t): return 'never' if not t else f'{(time.time()-t)/60:.0f} min ago'
 def status(db, a):
     pid, last = store.holder('run.lock'), store.get(db, 'tick_finished')
     health = f'running now (pid {pid})' if pid else 'STALE: no completed pass in 2 hours' if not last or time.time()-last > 7200 else 'ok'
-    print(f"Runner: {health}. Last pass finished {ago(last)}.{'  PAUSED' if store.get(db, 'paused') else ''}")
+    print(f"Runner: {health}. Last pass finished {ago(last)}.{'  PAUSED' if store.get(db, 'paused') else ''}{'  LOW EFFORT' if store.get(db, 'low_effort') == 'on' else ''}")
     print(f"CLI invocations in 24h: {pipeline.used(db)}/{store.get(db, 'max_calls_day') or 'no limit'}   Free disk: {shutil.disk_usage(store.ROOT).free/2**30:.1f} GiB\n")
     for p in db.execute('select * from projects order by name'):
         n = db.execute("select count(*) n from tasks where project=? and status='queued'", (p['name'],)).fetchone()['n']
@@ -340,6 +340,7 @@ def doctor(db, a):
 def setting(db, a):
     if a.key not in store.DEFAULTS: fail('settings: ' + ', '.join(store.DEFAULTS))
     if a.key == 'auto' and a.value not in ('merge', 'pr', 'off'): fail('auto is merge, pr or off')
+    if a.key == 'low_effort' and a.value not in ('on', 'off'): fail('low_effort is on or off')
     if a.key == 'login':      # only for projects added from now on
         db.execute('insert or ignore into accounts(project,agent,login) select name,1,? from projects where github is not null', (store.get(db, 'login'),))
     store.put(db, a.key, type(store.DEFAULTS[a.key])(a.value))
@@ -372,8 +373,9 @@ def main(argv=None):
     A = lambda *n, **k: (n, k)
     cmd('loop',studio.configure,'let a project find its own improvements, with an optional goal',A('name'),A('goal',nargs='?',default=''),A('--hours',type=float,default=0),A('--off',action='store_true'))
     cmd('intelligence', intelligence.settings, 'show or replace optional provider settings for one project',
-        A('name'), A('--topic', help='public research question for Gemini Search'),
+        A('name'), A('--topic', help='public question for DeepSeek web research'),
         A('--source', action='append', default=[], help='tracked file for DeepSeek drafting (repeatable)'),
+        A('--check', action='store_true', help='let Gemini check each DeepSeek draft (sends it to Google)'),
         A('--requests', type=int, default=12, help='total extra API requests per 24 hours'),
         A('--off', action='store_true'))
     cmd('note',studio.remember,'add product evidence',A('name'),A('kind',choices=['research','feedback','idea','metric']),A('text'))

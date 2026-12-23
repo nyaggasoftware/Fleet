@@ -350,9 +350,12 @@ def _tick(db, say):
             if w.is_alive(): w.terminate()
         for w in workers: w.join()
 
+LOW_EFFORT_AGENTS = 8
+
 def _start(db, say, workers):
     if shutil.disk_usage(store.ROOT).free < store.get(db, 'min_free_gb') * 2**30: return say('Too little free disk')
     slots, limit = store.get(db, 'jobs_per_tick'), store.get(db, 'max_calls_day')
+    if store.get(db, 'low_effort') == 'on': slots = min(slots, LOW_EFFORT_AGENTS)
     started = 0
     projects = db.execute("""select p.* from projects p order by
         (select max(created) from jobs j where j.project=p.name) nulls first, p.created, p.name""").fetchall()
