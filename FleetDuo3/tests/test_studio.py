@@ -30,6 +30,8 @@ class Product(t.Case):
         failed=lambda:self.db.execute('select count(*) from baselines').fetchone()[0]
         self.assertEqual((store.requeue(self.db,904),failed()),(0,1))      # not retryable, so its project's failed baseline stays
         self.assertEqual((store.requeue(self.db,901),failed()),(1,0))
+        self.db.execute("update tasks set status='cancelled' where id=903")
+        self.assertEqual(press('r')[2][0],'cancelled');self.cli('retry',903);self.assertEqual(press()[2][0],'queued')
     def test_lenses_and_history(self):
         self.cli('note','p','feedback','Playback freezes on first load.')
         with patch.object(pipeline,'sandbox',return_value=(0,b'',b'')),patch.object(models,'edit',return_value=dict(status='skip',title='none',summary='Measure wait time')) as edit:

@@ -351,7 +351,7 @@ def new_task(db, a):
                              (a.name, a.text.splitlines()[0][:200], a.text, time.time())).lastrowid)
 
 def retry(db, a):
-    if not store.requeue(db, a.task):
+    if not store.requeue(db, a.task, cancelled=True):
         fail('no waiting or held task with that number')
 
 def remove(db, a):
