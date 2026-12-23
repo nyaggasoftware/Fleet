@@ -111,6 +111,7 @@ def excerpts(repo, paths, task):
     for listed in paths:
         for name in git(repo, 'ls-files', '-z', '--', ':(literal)'+listed).decode(errors='replace').split('\0'):
             file = repo/name
+            if name != listed and not (listed.endswith('/') and name.startswith(listed)): continue      # a file that became a folder shares nothing
             if not name or name in found or not allowed(name) or file.resolve() != file or not file.is_file() or file.stat().st_size > 1_000_000: continue
             try: code = file.read_bytes().decode()
             except UnicodeError: continue
@@ -309,13 +310,20 @@ def implement(db, name, repo, advice):
             file = repo/path
             if file.resolve()!=file or not file.is_file() or file.stat().st_nlink != 1:
                 return None, 'unsafe file'
-            content = changes[path].decode() if path in changes else file.read_bytes().decode()
+            content = file.read_bytes().decode()
             if content.count(old)!=1:
                 return None, 'ambiguous replacement'
-            updated = content.replace(old,new,1)
-            if sensitive(updated):
+            at = content.index(old)
+            if any(at < end and start < at+len(old) for start,end,_ in changes.get(path,[])):
+                return None, 'overlapping replacements'
+            changes.setdefault(path,[]).append((at,at+len(old),new))
+        # Every place was found in the original file, so no edit can reach text the model was not shown.
+        for path, places in changes.items():
+            content = (repo/path).read_bytes().decode()
+            for start, end, new in sorted(places,reverse=True): content = content[:start]+new+content[end:]
+            if sensitive(content):
                 return None, 'unsafe content'
-            changes[path] = updated.encode()
+            changes[path] = content.encode()
     except (ValueError,TypeError,AttributeError,KeyError,RecursionError):
         return None, 'malformed implementation'
     if not db.execute('select 1 from intelligence where project=? and generation=?',(name,generation)).fetchone():

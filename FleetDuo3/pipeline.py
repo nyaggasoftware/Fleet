@@ -110,6 +110,11 @@ def carried(db, task, repo):
     old = db.execute("select title,summary from jobs where task=? and sha<>'' order by id desc", (task['id'],)).fetchone()
     return dict(status='changed', title=old['title'].replace('\u200b', ''), summary=old['summary'].replace('\u200b', ''))
 
+def most_calls(db, name):
+    """What one job may use at most. A daily limit too small for a third attempt means two attempts, not a standstill."""
+    limit = store.get(db, 'max_calls_day')
+    return CALLS_AFTER_DEEPSEEK if intelligence.routing(db, name)['implement'] and not 0 < limit < CALLS_AFTER_DEEPSEEK else CALLS_PER_JOB
+
 def fitting(db, project, jid, repo):
     """Changes by other agents, not shipped yet, that still apply to this checkout. An edit that breaks one of them clashes with it."""
     fits = set()
@@ -162,7 +167,7 @@ def work(db, project, task, job, jid, repo_api, titles=()):
                 writer = route.choose(db, jid, level) if direct and not feedback else 'Claude'
             elif attempt == 2: writer = editor if editor in route.LADDER else 'Claude'      # whoever wrote it gets one correction
             else: writer = route.above(editor)
-            if attempt == 1 and writer != 'Claude': most = 3
+            if attempt == 1 and writer != 'Claude' and most_calls(db, project['name']) > CALLS_PER_JOB: most = 3
             peers = [*others, *(printable(t, 200) for t in titles)]
             while writer != 'Claude' and not said:
                 studio.phase(db,jid,writer)
@@ -412,16 +417,17 @@ def _start(db, say, workers):
         except Exception as e:        # one broken project must not stop the others
             pending.pop(name)
             say(f"{name}: {printable(str(e), 300)}")
-    per_job = CALLS_AFTER_DEEPSEEK if db.execute('select 1 from routing where implement=1').fetchone() else CALLS_PER_JOB
-    def full():
+    reserved = 0      # by workers of this pass, whose calls are not in the table yet
+    def full(name=None):
         if started >= slots or store.get(db, 'paused'): return True
-        if limit and used(db) + per_job*(len(workers)+1) > limit:
+        if limit and used(db) + reserved + most_calls(db, name) > limit:
             say('Daily CLI invocation limit reached')
             return True
     def launch(fn, *job):
         if slots == 1: return fn(db, *job, say)
         w = multiprocessing.get_context('fork').Process(target=_worker, args=(os.getpid(), fn, *job, say))
         w.start(); workers.append(w)
+        nonlocal reserved; reserved += most_calls(db, job[0]['name'])
     head = lambda name, p: apis[name].head() if name in apis else text(p['path'], 'rev-parse', 'HEAD')
     for j in db.execute("select * from jobs where status='unreviewed' and updated<? order by id", (time.time()-3600,)).fetchall():
         p = pending.get(j['project'])
@@ -440,7 +446,7 @@ def _start(db, say, workers):
     for turn, source in itertools.product(range(agents), ('you', 'issue', 'studio')):      # every project gets one agent before any gets a second
         if source == 'you': pending = dict(everyone)
         for name, p in list(pending.items()):
-            if full(): return started
+            if full(name): return started
             try:
                 if busy[name] >= agents: continue
                 if source == 'studio': studio.seed(db, p)

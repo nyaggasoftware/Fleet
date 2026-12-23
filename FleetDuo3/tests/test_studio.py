@@ -285,6 +285,13 @@ class Intelligence(t.Case):
         asked,edits,_=self.run_with([self.replacement(0,1),self.replacement(1,2),'{"escalate":true}'],[(True,'')]*3,['REVISE','REVISE','APPROVE'],['x = 9\n'])
         self.assertIn('Handle negatives',asked[1][1]);self.assertIn('Handle negatives',edits[0]);self.assertEqual(self.job()['status'],'awaiting')
 
+    def test_a_small_daily_limit_means_two_attempts_not_a_standstill(self):
+        self.cli('set','max_calls_day',4)
+        asked,_,_=self.run_with([self.replacement(0,1),self.replacement(1,2)],[(False,'x')]*2,[])
+        self.assertEqual((len(asked),self.job()['status']),(2,'held'))
+        self.assertEqual([pipeline.most_calls(self.db,n) for n in ('p','unrelated')],[4,4])
+        self.cli('set','max_calls_day',0);self.assertEqual([pipeline.most_calls(self.db,n) for n in ('p','unrelated')],[5,4])
+
     def test_claude_never_gets_more_than_two_attempts_in_a_job(self):
         asked,edits,_=self.run_with(['bad','bad'],[(False,'x')]*5,[],['x = 1\n','x = 2\n','x = 3\n'])
         self.assertEqual((len(asked),len(edits),self.job()['status']),(2,2,'held'))
@@ -324,6 +331,8 @@ class Intelligence(t.Case):
         self.assertEqual(list(got),['src/big.py','tests/test_big.py','src/other.py'])
         start,part=got['src/big.py'];self.assertIn('parse_colour',part);self.assertLessEqual(len(part),intelligence.ROOM_PER_FILE)
         self.assertEqual(big.splitlines()[start-1],part.splitlines()[0])
+        self.commit(self.repo_path,{'was_file.py/private.py':b'n = 1\n'})
+        self.assertEqual(intelligence.excerpts(self.repo_path,['was_file.py','src/other.py'],'x').keys(),{'src/other.py'})
         with self.assertRaises(SystemExit):self.cli('intelligence','p','--source','../')
         with self.assertRaises(SystemExit):self.cli('intelligence','p','--source','.git/')
 
@@ -331,6 +340,10 @@ class Intelligence(t.Case):
         (self.repo_path/'app.py').write_text('a = 1\nb = 2\n')
         def run(*edits):return intelligence.implement(self.db,'p',self.repo_path,dict(draft=json.dumps(dict(title='T',summary='S',edits=[dict(path='app.py',old=o,new=n) for o,n in edits])),_scope=(self.config['generation'],{'app.py':[1,'a = 1\nb = 2\n']})))[0]
         self.assertIsNone(run(('a = 1','a = 3'),('missing','x')));self.assertEqual((self.repo_path/'app.py').read_text(),'a = 1\nb = 2\n')
+        self.assertIsNone(run(('a = 1\nb','c'),('b = 2','d')))
+        (self.repo_path/'app.py').write_text('a = 1\nb = 2\nunseen\na = 1\n')      # the second a = 1 was not shown
+        self.assertIsNone(run(('a = 1\nb = 2','c = 3'),('a = 1','stolen')));self.assertIn('unseen\na = 1',(self.repo_path/'app.py').read_text())
+        (self.repo_path/'app.py').write_text('a = 1\nb = 2\n')
         self.assertTrue(run(('a = 1','a = 3'),('b = 2','b = 4')));self.assertEqual((self.repo_path/'app.py').read_text(),'a = 3\nb = 4\n')
 
     def test_deepseek_cannot_override_hold(self):
