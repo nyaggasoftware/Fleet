@@ -35,13 +35,19 @@ class Product(t.Case):
     def test_usage_box(self):
         now=1_800_000_000
         self.assertIn('nothing to compare',studio.usage(self.db,now)[2])
-        def job(i,ago,note=''):self.db.execute("insert into jobs(id,task,project,key,github,base,branch,status,note,created,updated) values(?,1,'p','p','','b','b','error',?,?,0)",(i,note,now-ago))
-        def call(i,ago,usd,who='claude'):self.db.execute('insert into calls(job,provider,model,started,usd) values(?,?,?,?,?)',(i,who,'m',now-ago,usd))
+        def job(i,note='',p='p'):self.db.execute("insert into jobs(id,task,project,key,github,base,branch,status,note,created,updated) values(?,1,?,'p','','b','b','error',?,0,0)",(i,p,note))
+        def call(i,ago,usd,ok=1,who='claude'):self.db.execute('insert into calls(job,provider,model,started,usd,ok) values(?,?,?,?,?,?)',(i,who,'m',now-ago,usd,ok))
         limit="Claude failed: You've hit your 5-hour limit"
-        job(1,40000);job(2,30000,limit);job(3,29000,limit);job(4,100)      # one limit, seen twice
-        call(1,60000,99);call(1,40000,8);call(4,7200,3);call(4,100,1);call(4,100,None,'codex')
+        job(1,limit);call(1,60000,99);call(1,45000,0,0)       # an older limit
+        job(2,limit);call(2,40000,8);call(2,30000,0,0)        # paid work, then the limit, in one job
+        job(3,limit);call(3,29000,0,0)                        # a retry against the same limit
+        job(4);call(4,7200,3);call(4,100,1);call(4,100,None,who='codex')
         text='\n'.join(studio.usage(self.db,now))
         for part in ('$4.00 at API prices, 2 calls','Last hour $1.00   Codex 1 calls','after $8.00. Now at about 50%','####'):self.assertIn(part,text)
+        job(5,limit);call(5,50,0,0)                           # a new limit soon after work that succeeded
+        self.assertIn('after $4.00. Now at about 100%','\n'.join(studio.usage(self.db,now)))
+        for i in range(6,20):job(i,p='q'+str(i));call(i,10,1)
+        self.assertIn('3 more projects     $   3.00','\n'.join(studio.usage(self.db,now)))
     def test_lenses_and_history(self):
         self.cli('note','p','feedback','Playback freezes on first load.')
         with patch.object(pipeline,'sandbox',return_value=(0,b'',b'')),patch.object(models,'edit',return_value=dict(status='skip',title='none',summary='Measure wait time')) as edit:

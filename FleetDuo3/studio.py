@@ -73,17 +73,22 @@ def usage(db,now):
     def spent(a,b,who='claude'):return db.execute('select coalesce(sum(usd),0),count(*) from calls where provider=? and started>? and started<=?',(who,a,b)).fetchone()
     window=5*3600
     used,calls=spent(now-window,now)
-    hits=[r[0] for r in db.execute("select created from jobs where status='error' and note like '%hit your 5-hour limit%' order by created desc")]
+    hits=[r[0] for r in db.execute("""select max(c.started) from jobs j join calls c on c.job=j.id and c.provider='claude' and c.ok=0
+        where j.status='error' and j.note like '%hit your 5-hour limit%' group by j.id order by 1 desc""")]
     out=[f'CLAUDE, LAST 5 HOURS   ${used:.2f} at API prices, {calls} calls',f'Last hour ${spent(now-3600,now)[0]:.2f}   Codex {spent(now-window,now,"codex")[1]} calls']
     if hits:
-        first=min(t for t in hits if t>hits[0]-window);full=spent(first-window,first)[0]
+        # Retries that keep failing are the same limit. A call that worked in between means a new one.
+        worked=db.execute("select coalesce(max(started),0) from calls where provider='claude' and ok=1 and started<?",(hits[0],)).fetchone()[0]
+        first=min(t for t in hits if t>worked);full=spent(first-window,first)[0]
         when=time.strftime('%d %b %H:%M',time.localtime(first))
         out.append(f'Limit last hit {when} after ${full:.2f}'+(f'. Now at about {100*used/full:.0f}% of that' if full else ''))
     else:out.append('No 5-hour limit hit yet, so there is nothing to compare with')
     out.append('')
-    for r in db.execute("""select j.project,count(*),coalesce(sum(c.usd),0) from calls c join jobs j on j.id=c.job
-        where c.provider='claude' and c.started>? group by 1 order by 3 desc limit 12""",(now-window,)):
+    rows=db.execute("""select j.project,count(*),coalesce(sum(c.usd),0) from calls c join jobs j on j.id=c.job
+        where c.provider='claude' and c.started>? group by 1 order by 3 desc""",(now-window,)).fetchall()
+    for r in rows[:12]:
         out.append(f"{r[0][:18]:19}${r[2]:7.2f} {r[1]:4} calls  {'#'*round(20*r[2]/used) if used else ''}")
+    if rows[12:]:out.append(f'{len(rows)-12} more projects     ${sum(r[2] for r in rows[12:]):7.2f}')
     return out+['','Fleet only. Your other Claude use is not counted.   u close']
 
 def board(db,a):
