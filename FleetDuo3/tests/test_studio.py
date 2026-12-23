@@ -228,10 +228,10 @@ class Intelligence(t.Case):
             with patch.dict(t.os.environ,dict(env,**keys),clear=True),patch.object(intelligence,'post',side_effect=self.respond):
                 intelligence.prepare(self.db,project,dict(source='studio',title='t',body='b'),self.repo_path,1)
             return [h for h,_ in self.calls]
-        both=dict(GEMINI_API_KEY='g',DEEPSEEK_API_KEY='d')
+        both=dict(GEMINI_API_KEY='dummy-google',DEEPSEEK_API_KEY='dummy-deep')
         self.cli('intelligence','p','--topic','public question')
         self.db.executescript('drop table deepseek_topic; drop table gemini_check');store.connect().close()      # a database from before the change
-        self.assertEqual((hosts(GEMINI_API_KEY='g'),hosts(**both)),([],[]));self.assertIn('paused',self.cli('intelligence','p'))
+        self.assertEqual((hosts(GEMINI_API_KEY='dummy-google'),hosts(**both)),([],[]));self.assertIn('paused',self.cli('intelligence','p'))
         self.cli('intelligence','p','--topic','public question');self.assertEqual(hosts(**both),['api.deepseek.com'])
 
     def test_pipeline(self):
