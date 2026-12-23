@@ -1,5 +1,5 @@
-"""Automatic product briefs and a read-only terminal monitor."""
-import curses, time, json, re, shutil
+"""Automatic product briefs and a terminal monitor that can retry tasks."""
+import curses, time, json, re, shutil, sqlite3
 import store
 
 LENSES=[
@@ -71,7 +71,7 @@ def phase(db,jid,label):
 def board(db,a):
     db.execute('pragma query_only=on')
     def render():
-        rows=db.execute(f"""select p.name,s.enabled,s.seq,s.due,j.status,j.id,j.note,j.summary,j.created,
+        rows=db.execute(f"""select p.name,s.enabled,s.seq,s.due,j.status,j.id,j.task,j.note,j.summary,j.created,
             t.title,g.phase,(select count(*) from tasks q where q.project=p.name and q.status='queued') queue
             from projects p left join studio s on s.project=p.name
             left join jobs j on j.project=p.name and j.key=p.key and (j.status in {store.LIVE + ('published',)} or j.id=(select max(x.id) from jobs x where x.project=p.name and x.key=p.key))
@@ -94,8 +94,15 @@ def board(db,a):
     if a.once:
         top,lines,_=render()
         print('\n'.join(map(clean,top+lines)));return
+    def retry(tasks):
+        try:
+            db.execute('pragma query_only=off')
+            n=sum(store.requeue(db,x) for x in tasks)
+        except sqlite3.OperationalError as e:return f'Retry failed: {e}'
+        finally:db.execute('pragma query_only=on')
+        return f'{n} task{"s"*(n!=1)} queued to retry now' if n else 'Nothing to retry'
     def ui(s):
-        s.timeout(1000);pos=0
+        s.timeout(1000);pos=0;msg='';until=0
         try:curses.curs_set(0)
         except curses.error:pass
         if curses.has_colors():
@@ -117,8 +124,11 @@ def board(db,a):
                 put(h-3,r['summary'] or r['note'] or '')
                 put(h-2,r['note'] or '')
             else:put(4,'No projects yet. See README.md to add one.')
-            put(h-1,'Up/down select    q quit    Read only • run fleet.py show JOB to inspect',1)
+            put(h-1,msg if time.time()<until else 'Up/down select   r retry this task   R retry all delayed   q quit   fleet.py show JOB to inspect',1)
             key=s.getch()
             if key in (113,27):return
+            if key in (114,82):      # R leaves held tasks alone: those were stopped for a reason
+                tasks=[rows[pos]['task']] if key==114 and rows else [x['id'] for x in db.execute("select id from tasks where status='queued' and next_at>?",(time.time(),)).fetchall()] if key==82 else []
+                msg=retry(tasks);until=time.time()+4
             pos=max(0,pos+(key in (106,curses.KEY_DOWN))-(key in (107,curses.KEY_UP)))
     curses.wrapper(ui)

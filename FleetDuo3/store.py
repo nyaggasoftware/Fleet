@@ -33,6 +33,10 @@ create table if not exists baselines(key text, base text, cmd text, ok integer, 
 create table if not exists meta(k text primary key, v text not null);
 """
 
+def requeue(db, task):
+    db.execute('delete from baselines where ok=0 and key=(select p.key from projects p join tasks t on t.project=p.name where t.id=?)', (task,))
+    return db.execute("update tasks set status='queued',tries=0,next_at=0 where id=? and status in ('queued','held','skipped','cancelled')", (task,)).rowcount
+
 def connect():
     for d in (ROOT, JOBS, CLAUDE_CFG, CODEX_CFG):
         d.mkdir(parents=True, exist_ok=True)

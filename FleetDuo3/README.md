@@ -167,4 +167,4 @@ Revoke the AI logins and the `gh` login as well. The old FleetDuo state is never
 - Changes to CI, agent instructions, dependency manifests, lockfiles and dotfiles are always held for you to do by hand.
 - `CLAUDE.md` is deliberately not given to Claude. Put needed conventions in the task. Codex does see `AGENTS.md`, from the original commit.
 - Git LFS, submodules and GitHub Enterprise Server are not supported.
-- Run `python3 fleet.py brain` to monitor running jobs. Progress is a stage estimate.
+- Run `python3 fleet.py brain` to monitor running jobs. Progress is a stage estimate. `r` retries the selected task and `R` retries every task waiting out a delay, for example after a plan limit resets. `R` leaves held tasks alone.
