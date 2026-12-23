@@ -26,6 +26,10 @@ class Product(t.Case):
         self.assertEqual(press('j'),[wait,wait,('held',2,False),('proposed',2,False)])
         self.assertEqual(press('R'),[ready,ready,('held',2,False),('proposed',2,False)])
         self.assertEqual(press('r'),[ready,ready,ready,('proposed',2,False)])
+        self.db.execute("insert into baselines select key,'b','c',0,'' from projects")
+        failed=lambda:self.db.execute('select count(*) from baselines').fetchone()[0]
+        self.assertEqual((store.requeue(self.db,904),failed()),(0,1))      # not retryable, so its project's failed baseline stays
+        self.assertEqual((store.requeue(self.db,901),failed()),(1,0))
     def test_lenses_and_history(self):
         self.cli('note','p','feedback','Playback freezes on first load.')
         with patch.object(pipeline,'sandbox',return_value=(0,b'',b'')),patch.object(models,'edit',return_value=dict(status='skip',title='none',summary='Measure wait time')) as edit:
@@ -93,7 +97,9 @@ class Product(t.Case):
             studio.seed(self.db,r);studio.seed(self.db,r)
         self.assertEqual(self.db.execute('select count(*) from tasks').fetchone()[0],20)
     def test_low_effort_mode_lowers_the_agent_limit(self):
-        for i in range(12):self.project(self.repo(),name='p'+str(i),task='Fix')
+        repo=self.repo()
+        for i in range(31):
+            self.db.execute('insert into projects values(?,?,?,?,?,?,?)',('p'+str(i),str(repo),None,'p'+str(i),'true','[]',i));self.cli('task','p'+str(i),'Fix')
         self.db.execute("delete from meta where k in ('jobs_per_tick','max_calls_day')")
         started=[]
         class Worker:
@@ -105,7 +111,8 @@ class Product(t.Case):
                 pipeline._start(self.db,lambda *_:None,[])
             self.db.execute('delete from jobs');self.db.execute("update tasks set status='queued'")
             return len(started)
-        self.assertEqual((store.get(self.db,'low_effort'),count('on'),count('off')),('off',8,13))      # 12 plus the one from setUp
+        self.assertEqual((store.get(self.db,'low_effort'),count('on'),count('off')),('off',8,30))
+        self.cli('set','jobs_per_tick',5);self.assertEqual(count('on'),5)
         with self.assertRaises(SystemExit):self.cli('set','low_effort','maybe')
     def test_event_accounting(self):
         def fake(*a,**kw):
@@ -175,6 +182,15 @@ class Intelligence(t.Case):
         if path.startswith('/anthropic'):
             return 200,dict(stop_reason='end_turn',content=[dict(type='text',text='Measure friction',citations=[dict(url='https://example.org/study#1')])],usage=dict(input_tokens=5,output_tokens=6))
         return 200,dict(choices=[dict(finish_reason='stop',message=dict(content='x = 42'))],usage=dict(total_tokens=123))
+
+    def test_topic_chosen_for_google_waits_for_a_yes(self):
+        self.db.execute('delete from deepseek_topic')      # as after an upgrade
+        project,repo=self.db.execute('select * from projects').fetchone(),self.repo_path
+        def asked():
+            with patch.object(intelligence,'ask',return_value='') as ask:intelligence.prepare(self.db,project,dict(source='studio',title='t',body='b'),repo,1)
+            return [c.args[3] for c in ask.call_args_list]
+        self.assertNotIn('research',asked());self.assertIn('paused',self.cli('intelligence','p'))
+        self.cli('intelligence','p','--topic','public question');self.assertIn('research',asked())
 
     def test_pipeline(self):
         def refine(db,j,repo,prompt):

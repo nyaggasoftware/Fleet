@@ -94,11 +94,11 @@ def board(db,a):
     if a.once:
         top,lines,_=render()
         print('\n'.join(map(clean,top+lines)));return
-    def retry(tasks):
+    def retry(*task):
         try:
             db.execute('pragma query_only=off')
-            n=sum(store.requeue(db,x) for x in tasks)
-        except sqlite3.OperationalError as e:return f'Retry failed: {e}'
+            n=store.requeue(db,*task)
+        except sqlite3.OperationalError as e:return f'Retry failed, nothing changed: {e}'
         finally:db.execute('pragma query_only=on')
         return f'{n} task{"s"*(n!=1)} queued to retry now' if n else 'Nothing to retry'
     def ui(s):
@@ -127,8 +127,7 @@ def board(db,a):
             put(h-1,msg if time.time()<until else 'Up/down select   r retry this task   R retry all delayed   q quit   fleet.py show JOB to inspect',1)
             key=s.getch()
             if key in (113,27):return
-            if key in (114,82):      # R leaves held tasks alone: those were stopped for a reason
-                tasks=[rows[pos]['task']] if key==114 and rows else [x['id'] for x in db.execute("select id from tasks where status='queued' and next_at>?",(time.time(),)).fetchall()] if key==82 else []
-                msg=retry(tasks);until=time.time()+4
+            if key==82 or key==114 and rows:      # R leaves held tasks alone: those were stopped for a reason
+                msg=retry(*([rows[pos]['task'] or 0] if key==114 else []));until=time.time()+4
             pos=max(0,pos+(key in (106,curses.KEY_DOWN))-(key in (107,curses.KEY_UP)))
     curses.wrapper(ui)

@@ -33,9 +33,17 @@ create table if not exists baselines(key text, base text, cmd text, ok integer, 
 create table if not exists meta(k text primary key, v text not null);
 """
 
-def requeue(db, task):
-    db.execute('delete from baselines where ok=0 and key=(select p.key from projects p join tasks t on t.project=p.name where t.id=?)', (task,))
-    return db.execute("update tasks set status='queued',tries=0,next_at=0 where id=? and status in ('queued','held','skipped','cancelled')", (task,)).rowcount
+def requeue(db, task=None):
+    """One task, or every task waiting out a delay. One transaction, so a task cancelled or held meanwhile stays that way."""
+    where, arg = ("status='queued' and next_at>?", time.time()) if task is None else ("id=? and status in ('queued','held','skipped','cancelled')", task)
+    db.execute('begin immediate')
+    try:
+        db.execute(f'delete from baselines where ok=0 and key in (select key from projects where name in (select project from tasks where {where}))', (arg,))
+        n = db.execute(f"update tasks set status='queued',tries=0,next_at=0 where {where}", (arg,)).rowcount
+        db.execute('commit')
+        return n
+    except BaseException:
+        db.execute('rollback'); raise
 
 def connect():
     for d in (ROOT, JOBS, CLAUDE_CFG, CODEX_CFG):

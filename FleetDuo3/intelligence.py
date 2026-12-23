@@ -15,6 +15,7 @@ create table if not exists intelligence(
  project text primary key references projects(name) on delete cascade,
  topic text, sources text, quota integer, generation text);
 create table if not exists gemini_check(project text primary key references projects(name) on delete cascade);
+create table if not exists deepseek_topic(project text primary key references projects(name) on delete cascade);
 create table if not exists advice(
  project text references projects(name) on delete cascade,
  kind text, fingerprint text, expires real, content text,
@@ -24,6 +25,10 @@ create table if not exists api_requests(
  model text, kind text, result text, tokens integer);
 create index if not exists api_recent on api_requests(project,started);
 """
+
+def searches(db, name):
+    """Topics set before research moved from Google to DeepSeek need the owner's yes for the new provider."""
+    return db.execute('select 1 from deepseek_topic where project=?', (name,)).fetchone()
 
 def settings(db, args):
     name = args.name
@@ -45,6 +50,8 @@ def settings(db, args):
             db.execute('delete from advice where project=?', (name,))
             db.execute('delete from intelligence where project=?', (name,))
             db.execute('delete from gemini_check where project=?', (name,))
+            db.execute('delete from deepseek_topic where project=?', (name,))
+            if args.topic: db.execute('insert into deepseek_topic values(?)', (name,))
             if args.check: db.execute('insert into gemini_check values(?)', (name,))
             if not args.off:
                 db.execute('insert into intelligence values(?,?,?,?,?)',
@@ -57,7 +64,7 @@ def settings(db, args):
     if not row:
         print('Extra providers off')
         return
-    print('DeepSeek public research topic:', printable(row['topic'] or 'off'))
+    print('DeepSeek public research topic:', printable(row['topic'] or 'off') + ('' if not row['topic'] or searches(db, name) else '  (paused: chosen for Google. Run --topic again to allow DeepSeek)'))
     print('DeepSeek files:', row['sources'], 'API requests per 24h:', row['quota'])
     print('Gemini checks drafts:', 'on' if checked(db, name) else 'off')
     for provider in ['GEMINI', 'DEEPSEEK']:
@@ -189,7 +196,7 @@ def prepare(db, project, task, repo, jid):
     cfg = db.execute('select * from intelligence where project=?',(name,)).fetchone()
     if not cfg: return {}
     result = {}
-    if cfg['topic'] and task['source']=='studio':
+    if cfg['topic'] and task['source']=='studio' and searches(db,name):
         result['research'] = ask(db,cfg,jid,'research',
             'Search the web for primary evidence about this public topic. Give one testable improvement, limitations and a metric in 100 words. Cite sources. Topic: '+cfg['topic'], 7*86400)
     paths = json.loads(cfg['sources'])
