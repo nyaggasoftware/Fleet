@@ -46,13 +46,13 @@ def claude_argv(exe, model, effort, usd):
 def gateway(url):
     """A proxy such as CLIProxyAPI. Plain http would show the key to the network, so it only works on this computer."""
     u = urllib.parse.urlsplit(url)
-    if u.username or u.query or u.fragment or not u.hostname or not (u.scheme == 'https' or u.scheme == 'http' and u.hostname in ('127.0.0.1', '::1', 'localhost')):
+    if '@' in u.netloc or u.query or u.fragment or not u.hostname or not (u.scheme == 'https' or u.scheme == 'http' and u.hostname in ('127.0.0.1', '::1', 'localhost')):
         raise Failed('claude_base_url needs https, or http on 127.0.0.1')
     return url
 
 def gateway_key():
     f = store.CLAUDE_CFG/'gateway-key'
-    if not f.is_file(): raise Failed(f'no gateway key. Put it in {f}')
+    if f.is_symlink() or not f.is_file(): raise Failed(f'no gateway key. Put it in {f}')
     if f.stat().st_mode & 0o077: raise Failed(f'other users can read the gateway key. Run: chmod 600 {f}')
     key = f.read_text().strip()
     if not key or len(key.split()) != 1: raise Failed(f'{f} must hold one key and nothing else')
@@ -66,7 +66,7 @@ def edit(db, job, repo, prompt):
         gateway_key()
         env = {'ANTHROPIC_BASE_URL': gateway(url)}
         # Read inside the sandbox: a key in bwrap's arguments would show in ps.
-        argv = ['/bin/sh', '-c', 'ANTHROPIC_AUTH_TOKEN="$(cat /cfg/gateway-key)" exec "$@"', 'sh', *argv]
+        argv = ['/bin/sh', '-c', 'k=$(cat /cfg/gateway-key) && [ -n "$k" ] || exit 1; ANTHROPIC_AUTH_TOKEN="$k" exec "$@"', 'sh', *argv]
     def go(usage):
         code, out, err = sandbox(argv, repo, writable=True, net=True, timeout=1800,
             stdin=prompt.encode(), rw=[(store.CLAUDE_CFG, '/cfg')], ro=[*ro, (repo/'.git', '/work/.git')],

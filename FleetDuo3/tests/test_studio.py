@@ -129,7 +129,7 @@ class Product(t.Case):
         self.assertEqual([argv[argv.index(f)+1] for f in ('--model','--effort')],['opus','medium'])
         self.assertFalse({'--max-budget-usd','--max-turns'}&set(argv))
     def test_claude_gateway(self):
-        for bad in ('http://example.com','ftp://127.0.0.1','https://u:p@example.com','localhost:8317'):
+        for bad in ('http://example.com','ftp://127.0.0.1','https://u:p@example.com','https://:p@example.com','localhost:8317'):
             with self.assertRaises(SystemExit):self.cli('set','claude_base_url',bad)
         self.cli('set','claude_base_url','http://127.0.0.1:8317')
         key=store.CLAUDE_CFG/'gateway-key'
@@ -144,6 +144,35 @@ class Product(t.Case):
             self.assertIn('gateway-key',box.call_args.args[0][2]);self.assertNotIn('sk-secret',str(box.call_args))
             self.cli('set','claude_base_url','');refused('Claude failed')
             self.assertEqual(box.call_args.args[0][0],'claude');self.assertNotIn('ANTHROPIC_BASE_URL',box.call_args.kwargs['env'])
+    def test_gateway_key_reaches_only_the_gateway(self):
+        import http.server,threading
+        seen,mode=[],['ok']
+        class Proxy(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append((self.path,self.headers['Authorization']))
+                self.send_response(302 if mode[0]=='redirect' else 200)
+                if mode[0]=='redirect':self.send_header('Location','/elsewhere')
+                self.end_headers();self.wfile.write(b'{"data":[]}' if mode[0]=='ok' else b'<html>')
+            def log_message(self,*a):pass
+        server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Proxy);threading.Thread(target=server.serve_forever,daemon=True).start()
+        self.addCleanup(server.server_close);self.addCleanup(server.shutdown)
+        self.cli('set','claude_base_url',f'http://127.0.0.1:{server.server_port}')
+        key=store.CLAUDE_CFG/'gateway-key';key.write_text('sk-secret');key.chmod(0o600)
+        def doctor():
+            out=t.io.StringIO()
+            with t.contextlib.redirect_stdout(out):
+                try:fleet.main(['doctor'])
+                except SystemExit:pass
+            return next(l for l in out.getvalue().splitlines() if 'claude gateway' in l)
+        self.assertTrue(doctor().startswith('ok'))
+        for mode[0] in ('html','redirect'):self.assertTrue(doctor().startswith('FAIL'))
+        self.assertEqual(seen,[('/v1/models','Bearer sk-secret')]*3)
+        with patch.object(models,'sandbox',return_value=(1,b'{}',b'')) as box,patch.object(models,'tool',return_value=(['claude'],[])):
+            with self.assertRaises(models.Failed):models.edit(self.db,1,t.TMP,'x')
+            script=box.call_args.args[0][2]
+            key.rename(key.with_name('real'));key.symlink_to(key.with_name('real'))
+            with self.assertRaisesRegex(models.Failed,'no gateway key'):models.edit(self.db,1,t.TMP,'x')
+        self.assertNotEqual(t.subprocess.run(['/bin/sh','-c',script.replace('/cfg/gateway-key','/nonexistent'),'sh','true'],stderr=t.subprocess.DEVNULL).returncode,0)
     def test_rollback(self):
         with patch.object(pipeline,'sandbox',return_value=(0,b'',b'')),patch.object(models,'edit',return_value=dict(status='skip',title='none',summary='skip')):
             self.tick()
