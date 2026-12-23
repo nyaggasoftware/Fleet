@@ -98,6 +98,24 @@ class Product(t.Case):
         for r in self.db.execute('select * from projects').fetchall():
             studio.seed(self.db,r);studio.seed(self.db,r)
         self.assertEqual(self.db.execute('select count(*) from tasks').fetchone()[0],20)
+    def test_low_effort_mode_lowers_the_agent_limit(self):
+        repo=self.repo()
+        for i in range(31):
+            self.db.execute('insert into projects values(?,?,?,?,?,?,?)',('p'+str(i),str(repo),None,'p'+str(i),'true','[]',i));self.cli('task','p'+str(i),'Fix')
+        self.db.execute("delete from meta where k in ('jobs_per_tick','max_calls_day')")
+        started=[]
+        class Worker:
+            def __init__(self,**k):pass
+            def start(self):started.append(1)
+        def count(mode):
+            started.clear();self.cli('set','low_effort',mode)
+            with patch.object(pipeline.multiprocessing,'get_context',return_value=type('C',(),dict(Process=Worker))):
+                pipeline._start(self.db,lambda *_:None,[])
+            self.db.execute('delete from jobs');self.db.execute("update tasks set status='queued'")
+            return len(started)
+        self.assertEqual((store.get(self.db,'low_effort'),count('on'),count('off')),('off',8,30))
+        self.cli('set','jobs_per_tick',5);self.assertEqual(count('on'),5)
+        with self.assertRaises(SystemExit):self.cli('set','low_effort','maybe')
     def test_event_accounting(self):
         def fake(*a,**kw):
             (kw['rw'][1][0]/'answer.json').write_text(json.dumps(dict(verdict='HOLD',reasons='test')))
@@ -140,20 +158,37 @@ class Intelligence(t.Case):
         self.env.start()
         self.addCleanup(self.env.stop)
         self.calls = []
-        self.cli('intelligence','p','--topic','public question','--source','app.py')
+        self.cli('intelligence','p','--topic','public question','--source','app.py','--check')
         self.config = self.db.execute('select * from intelligence').fetchone()
 
     def respond(self, host, path, headers, data):
         self.calls.append((host,data))
         if host.startswith('generativelanguage'):
-            return 200,dict(steps=[dict(type='model_output',content=[dict(type='text',text='Measure friction',
-                        annotations=[dict(type='url_citation',url='https://example.org/study')])])])
+            return 200,dict(candidates=[dict(finishReason='STOP',content=dict(parts=[dict(text='secret musing',thought=True),dict(text='Misses negatives')]))],usageMetadata=dict(totalTokenCount=77))
+        if path.startswith('/anthropic'):
+            return 200,dict(stop_reason='end_turn',content=[dict(type='text',text='Measure friction',citations=[dict(url='https://example.org/study#1')])],usage=dict(input_tokens=5,output_tokens=6))
         return 200,dict(choices=[dict(finish_reason='stop',message=dict(content='x = 42'))],usage=dict(total_tokens=123))
+
+    def test_topic_chosen_for_google_waits_for_a_yes(self):
+        project=self.db.execute('select * from projects').fetchone()
+        def hosts(**keys):
+            self.calls.clear();self.db.execute('delete from advice')
+            env={k:v for k,v in t.os.environ.items() if k not in ('GEMINI_API_KEY','DEEPSEEK_API_KEY')}
+            with patch.dict(t.os.environ,dict(env,**keys),clear=True),patch.object(intelligence,'post',side_effect=self.respond):
+                intelligence.prepare(self.db,project,dict(source='studio',title='t',body='b'),self.repo_path,1)
+            return [h for h,_ in self.calls]
+        both=dict(GEMINI_API_KEY='dummy-google',DEEPSEEK_API_KEY='dummy-deep')
+        self.cli('intelligence','p','--topic','public question')
+        self.db.executescript('drop table deepseek_topic; drop table gemini_check');store.connect().close()      # a database from before the change
+        self.assertEqual((hosts(GEMINI_API_KEY='dummy-google'),hosts(**both)),([],[]));self.assertIn('paused',self.cli('intelligence','p'))
+        self.cli('intelligence','p','--topic','public question');self.assertEqual(hosts(**both),['api.deepseek.com'])
 
     def test_pipeline(self):
         def refine(db,j,repo,prompt):
             self.assertIn('example.org/study', prompt)
             self.assertIn('x = 42',prompt)
+            self.assertIn('Misses negatives',prompt)
+            self.assertNotIn('secret musing',prompt)
             self.assertEqual((repo/'app.py').read_text(), 'x = 0\n')
             (repo/'app.py').write_text('x = 43\n')
             return dict(status='changed',title='Improve',summary='New')
@@ -162,10 +197,19 @@ class Intelligence(t.Case):
         self.assertEqual(self.job()['status'],'awaiting',self.job()['note'])
         self.assertIn('+x = 43', review.call_args.args[-1])
         self.assertNotIn('example.org/study', review.call_args.args[-1])
-        self.assertEqual(len(self.calls),2)
+        self.assertEqual(['deepseek' in host for host,_ in self.calls],[True,True,False])
         self.assertNotIn('Private project', str(self.calls[0]))
+        self.assertNotIn('x = 0', str(self.calls[0]))
         self.assertIn('x = 0', str(self.calls[1]))
+        self.assertIn('x = 42', str(self.calls[2]))
         self.assertIn('123',self.cli('usage'))
+
+    def test_gemini_sees_nothing_without_check(self):
+        self.cli('intelligence','p','--source','app.py')
+        with patch.object(intelligence,'post',self.respond):
+            d = intelligence.prepare(self.db,dict(name='p'),dict(source='you',title='Fix',body=''),self.repo_path,1)
+        self.assertEqual(list(d),['draft'])
+        self.assertEqual([host for host,_ in self.calls],['api.deepseek.com'])
 
     def test_cache_quota_and_opt_out(self):
         self.cli('intelligence','p','--source','app.py','--requests',1)
@@ -190,7 +234,7 @@ class Intelligence(t.Case):
                 self.assertEqual(d['memory'],'x = 42')
         self.assertIn('p-idea0',str(self.calls[0]))
         self.assertNotIn('q-idea',str(self.calls))
-        self.assertEqual(len(self.calls),2)
+        self.assertEqual(len(self.calls),3)      # memory, draft and check, then the cache
 
     def test_private_files(self):
         self.assertFalse(intelligence.allowed('../a.py'))
@@ -209,7 +253,7 @@ class Intelligence(t.Case):
             for topic in ['one','two']:
                 self.assertFalse(intelligence.ask(self.db,self.config,1,'research',topic,30))
             self.assertEqual(post.call_count,1)
-        with patch.object(intelligence,'post',return_value=(200,dict(steps=[]))):
+        with patch.object(intelligence,'post',return_value=(200,dict(stop_reason='end_turn',content=[dict(type='text',text='No sources')],usage={}))):
             self.assertEqual(intelligence.generate('research','g','key','topic')[0],'uncited')
 
     def test_failure_keeps_editor(self):

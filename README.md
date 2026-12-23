@@ -31,7 +31,7 @@ No sign-in and no AI calls. This shows the dashboard with made-up projects:
 - Lets you choose a GitHub account for each agent.
 - Helps on projects other people maintain, through a branch, a fork or a saved patch, and never merges there.
 - Saves a tested change if Codex runs out, and retries the review every hour for up to eight days.
-- Can use DeepSeek for code drafts and memory, and Gemini for research, per project. [Both are off by default.](FleetDuo3/README.md#optional-research-code-drafts-and-project-memory)
+- Can use DeepSeek for web research, code drafts and memory, with Gemini checking the drafts, per project. [Both are off by default.](FleetDuo3/README.md#optional-research-code-drafts-and-project-memory)
 
 ## Before you use it
 

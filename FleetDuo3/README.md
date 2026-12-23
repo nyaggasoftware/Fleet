@@ -21,14 +21,15 @@ From FleetDuo3, replace the example project name and paths with your own. Start 
     python3 fleet.py usage
     python3 fleet.py intelligence clips --off
 
-Each configuration replaces the previous one. Use only `--topic` for Gemini or only `--source` for DeepSeek. The status command shows recent attempts and cached content, which can contain private code. Disabling clears this project's cache. It cannot recall data already sent.
+Each configuration replaces the previous one. Topics set before research moved to DeepSeek stay paused until you run `--topic` again. Use only `--topic` for web research or only `--source` for code drafts. Add `--check` to let Gemini look for faults in each draft before Claude sees it. The status command shows recent attempts and cached content, which can contain private code. Disabling clears this project's cache. It cannot recall data already sent.
 
-* Gemini receives only your public research question and a fixed instruction on discovery jobs. Google Search can issue additional queries. Fleet accepts only responses with HTTPS citation metadata and reuses them for seven days. Check sources before treating suggestions as evidence. No repository data is added to the search query.
+* For research, DeepSeek receives only your public question and a fixed instruction, on discovery jobs, and searches the web itself. Fleet accepts only responses with HTTPS citation metadata and reuses them for seven days. Check sources before treating suggestions as evidence. No repository data is added to the search query.
 * DeepSeek receives the task brief, selected recent notes and outcomes, research if available, and excerpts from up to three explicitly listed tracked source files. List up to eight files in priority order. Only regular files up to 100 KB qualify. Excerpts are limited to 65 lines and 3,500 characters each. Credential detection is best effort. Never select sensitive files or put secrets into tasks.
 * DeepSeek drafts replacement code and a test. Claude checks the draft against the checkout and can revise or reject it. Only Claude edits. The existing tests, Codex review and publication settings still apply. Revisions and reused patches skip extra calls. Identical drafts expire after a day.
 * After each group of eight completed outcomes, DeepSeek summarizes up to 40 past outcomes with job IDs. Summaries expire after 30 days. The original job records remain in SQLite. Other projects receive none of this context.
 * The extra providers share a per-project rolling 24-hour request cap (default 12). This counts attempts, including failed calls, independently of max_calls_day. It is not a dollar cap. A 401, 403 or 429 pauses that provider across the fleet for an hour. Missing keys, exhausted quotas, missing citations and API errors leave the ordinary Claude and Codex pipeline available. Neither CLI needs the extra keys.
-* Model overrides are GEMINI_MODEL (default gemini-4-neon) and DEEPSEEK_MODEL (default deepseek-flash). Verify access on your accounts. Gemini requires Google Search through the Interactions API. Results are untrusted suggestions. Live API operation and token savings require a pilot.
+* With `--check`, Gemini receives the task brief, the same excerpts and DeepSeek's draft. It never sees your other files. Google may use content sent with a free-tier key to improve its products, so leave this off for code you must keep private.
+* Model overrides are GEMINI_MODEL (default gemini-helium) and DEEPSEEK_MODEL (default deepseek-flash). Web research needs deepseek-flash. Verify access on your accounts. Results are untrusted suggestions. Live API operation and token savings require a pilot.
 
 ## Try the interface without signing in
 From the FleetDuo3 folder run `python3 demo.py` or `python3 demo.py --once`. This fixture uses 20 synthetic projects in a temporary database. Use arrows or j/k and q. A terminal of 105 columns by 30 rows works well.
@@ -132,7 +133,7 @@ If someone with write access requests changes on a Fleet PR, Fleet closes it, re
     systemctl --user status fleetduo3.service
     journalctl --user -fu fleetduo3.service      # follow the log
 
-The service runs nonstop and restarts itself. Up to 20 agents work at once, and up to three of them on one project. Lower `jobs_per_tick` if the machine runs short of memory or a login hits its rate limit. A pass ends when its slowest job does. With nothing to do it checks again every five minutes.
+The service runs nonstop and restarts itself. Fleet starts only as many agents as there is work for: up to 30 at once, and up to three of them on one project. Turn on low effort mode for at most 8, or lower `jobs_per_tick` if the machine runs short of memory or a login hits its rate limit. A pass ends when its slowest job does. With nothing to do it checks again every five minutes.
 
 Every project gets one agent before any project gets a second. Agents on the same project take different tasks, work in separate copies and are told what the others are doing. Changes land one at a time. When one lands, the others are put on the new version, tested and reviewed again, without a new Claude edit unless they conflict. On GitHub, `auto merge` keeps one Fleet PR open per project. A task you queued that needs another agent's unfinished work waits half an hour and tries again. Use `set agents_per_project 1` if tasks must run strictly in order.
 
@@ -145,7 +146,8 @@ If Codex cannot run, for example because its plan ran out, the tested change is 
     python3 fleet.py usage     # CLI starts, estimated tokens and outcomes
     python3 fleet.py set max_calls_day 100     # optional limit, 0 removes it
     python3 fleet.py set max_usd_call 2        # optional limit per Claude call
-    python3 fleet.py set jobs_per_tick 8       # fewer agents in total
+    python3 fleet.py set low_effort on         # at most 8 agents from the next pass, off by default
+    python3 fleet.py set jobs_per_tick 20      # change the normal maximum
     python3 fleet.py set agents_per_project 5  # more agents on one project
     python3 fleet.py set auto off              # ship nothing without me
 

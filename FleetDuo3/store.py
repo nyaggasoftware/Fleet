@@ -8,7 +8,7 @@ JOBS, CLAUDE_CFG, CODEX_CFG = ROOT/'jobs', ROOT/'claude', ROOT/'codex'
 LIVE = ('running', 'unreviewed', 'awaiting', 'publishing')      # each one occupies an agent
 DEFAULTS = dict(login='', claude_model='opus', claude_effort='medium', codex_model='gpt-6.3-astra', codex_effort='medium',
                 max_calls_day=0, max_usd_call=0.0,      # 0 means no limit
-                jobs_per_tick=20, agents_per_project=3, auto='merge', min_free_gb=5.0, test_minutes=10)
+                jobs_per_tick=30, low_effort='off', agents_per_project=3, auto='merge', min_free_gb=5.0, test_minutes=10)
 SCHEMA = """
 create table if not exists projects(name text primary key, path text, github text, key text unique not null,
   test text not null, ro text not null default '[]', created real not null);
