@@ -42,6 +42,17 @@ From the FleetDuo3 folder run `python3 demo.py` or `python3 demo.py --once`. Thi
 
 `doctor` prints the exact sign-in command for each AI tool. FleetDuo uses its own Claude and Codex logins, separate from your everyday ones, to reduce interference from personal settings. Claude Code 2.1.248+ and Codex CLI 0.179.0+ are required.
 
+### Send Claude through a proxy
+
+Fleet can send its Claude calls to a proxy that speaks the Anthropic API, such as [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI), instead of using its own Claude login. Put one of the proxy's API keys in a private file, then give Fleet the address:
+
+    (umask 077; cat > ~/.local/state/fleetduo3/claude/gateway-key)      # paste the key, then Enter and Ctrl+D
+    python3 fleet.py set claude_base_url http://127.0.0.1:8317
+    python3 fleet.py doctor
+    python3 fleet.py set claude_base_url ''                              # back to Fleet's own login
+
+The address must use https unless the proxy runs on this computer. The proxy sees every prompt and the code Claude reads. Codex still uses its own login. Check that the way your proxy gets its access is allowed by your provider's terms.
+
 If tests fail only because of your setup, fix it and run `retry TASK` to test the same commit again.
 
 npm 12 skips install scripts by default, and Claude Code does not start without its own, hence `--allow-scripts`. Use a fresh state directory and a normal account with at least 5 GiB free. Do not reuse an older FLEET_HOME. The preflight stops on failure. Complete separate logins using doctor’s printed commands and rerun it. The minimum version checks are inherited from v2 and are not a promise of compatibility. If bubblewrap fails, resolve that first. Never bypass isolation to run real jobs.
