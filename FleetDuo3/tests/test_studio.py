@@ -32,6 +32,27 @@ class Product(t.Case):
         self.assertEqual((store.requeue(self.db,901),failed()),(1,0))
         self.db.execute("update tasks set status='cancelled' where id=903")
         self.assertEqual(press('r')[2][0],'cancelled');self.cli('retry',903);self.assertEqual(press()[2][0],'queued')
+    def test_usage_box(self):
+        now=1_800_000_000
+        self.assertIn('nothing to compare',studio.usage(self.db,now)[2])
+        def job(i,note='',p='p'):self.db.execute("insert into jobs(id,task,project,key,github,base,branch,status,note,created,updated) values(?,1,?,'p','','b','b','error',?,0,0)",(i,p,note))
+        def call(i,ago,usd,ok=1,who='claude'):self.db.execute('insert into calls(job,provider,model,started,usd,ok) values(?,?,?,?,?,?)',(i,who,'m',now-ago,usd,ok))
+        limit="Claude failed: You've hit your 5-hour limit"
+        job(1,limit);call(1,60000,99);call(1,45000,0,0)       # an older limit
+        job(2,limit);call(2,40000,8);call(2,30000,0,0)        # paid work, then the limit, in one job
+        job(3,limit);call(3,29000,0,0)                        # a retry against the same limit
+        job(4);call(4,7200,3);call(4,100,1);call(4,100,None,who='codex')
+        text='\n'.join(studio.usage(self.db,now))
+        for part in ('$4.00 at API prices, 2 calls','Last hour $1.00   Codex 1 calls','after $8.00. Now at about 50%','####'):self.assertIn(part,text)
+        job(5,limit);call(5,50,0,0)                           # a new limit soon after work that succeeded
+        self.assertIn('after $4.00. Now at about 100%','\n'.join(studio.usage(self.db,now)))
+        with patch.object(self,'db',store.connect()):
+            self.db.execute('delete from calls');self.db.execute('delete from jobs')
+            job(1,limit);call(1,90000,12);call(1,86500,0,0)
+            job(2,'Claude failed: (429) rate_limit_error');call(2,60,0,0)      # a day later, through a proxy, with nothing in between
+            self.assertNotIn('$12.00','\n'.join(studio.usage(self.db,now)));self.db.close()
+        for i in range(6,20):job(i,p='q'+str(i));call(i,10,1)
+        self.assertIn('3 more projects     $   2.00','\n'.join(studio.usage(self.db,now)))
     def test_lenses_and_history(self):
         self.cli('note','p','feedback','Playback freezes on first load.')
         with patch.object(pipeline,'sandbox',return_value=(0,b'',b'')),patch.object(models,'edit',return_value=dict(status='skip',title='none',summary='Measure wait time')) as edit:

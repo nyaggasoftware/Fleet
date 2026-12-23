@@ -68,6 +68,29 @@ Untrusted notes and previous outcomes: {json.dumps([notes,history],ensure_ascii=
 def phase(db,jid,label):
     db.execute('insert or replace into stages values(?,?,?)',(jid,label,time.time()))
 
+def usage(db,now):
+    """Lines for the usage box. Plans do not publish their size, so what was used before the last limit is the yardstick."""
+    def spent(a,b,who='claude'):return db.execute('select coalesce(sum(usd),0),count(*) from calls where provider=? and started>? and started<=?',(who,a,b)).fetchone()
+    window=5*3600
+    used,calls=spent(now-window,now)
+    hits=[r[0] for r in db.execute("""select max(c.started) from jobs j join calls c on c.job=j.id and c.provider='claude' and c.ok=0
+        where j.status='error' and (j.note like '%hit your 5-hour limit%' or j.note like '%rate_limit_error%') group by j.id order by 1 desc""")]
+    out=[f'CLAUDE, LAST 5 HOURS   ${used:.2f} at API prices, {calls} calls',f'Last hour ${spent(now-3600,now)[0]:.2f}   Codex {spent(now-window,now,"codex")[1]} calls']
+    if hits:
+        # Retries that keep failing are the same limit. A call that worked in between means a new one.
+        worked=db.execute("select coalesce(max(started),0) from calls where provider='claude' and ok=1 and started<?",(hits[0],)).fetchone()[0]
+        first=min(t for t in hits if t>max(worked,hits[0]-window));full=spent(first-window,first)[0]
+        when=time.strftime('%d %b %H:%M',time.localtime(first))
+        out.append(f'Limit last hit {when} after ${full:.2f}'+(f'. Now at about {100*used/full:.0f}% of that' if full else ''))
+    else:out.append('No 5-hour limit hit yet, so there is nothing to compare with')
+    out.append('')
+    rows=db.execute("""select j.project,count(*),coalesce(sum(c.usd),0) from calls c join jobs j on j.id=c.job
+        where c.provider='claude' and c.started>? group by 1 order by 3 desc""",(now-window,)).fetchall()
+    for r in rows[:12]:
+        out.append(f"{r[0][:18]:19}${r[2]:7.2f} {r[1]:4} calls  {'#'*round(20*r[2]/used) if used else ''}")
+    if rows[12:]:out.append(f'{len(rows)-12} more projects     ${sum(r[2] for r in rows[12:]):7.2f}')
+    return out+['','Fleet only. Your other Claude use is not counted.   u close']
+
 def board(db,a):
     db.execute('pragma query_only=on')
     def render():
@@ -102,7 +125,7 @@ def board(db,a):
         finally:db.execute('pragma query_only=on')
         return f'{n} task{"s"*(n!=1)} queued to retry now' if n else 'Nothing to retry'
     def ui(s):
-        s.timeout(1000);pos=0;msg='';until=0
+        s.timeout(1000);pos=0;msg='';until=0;box=False
         try:curses.curs_set(0)
         except curses.error:pass
         if curses.has_colors():
@@ -124,9 +147,15 @@ def board(db,a):
                 put(h-3,r['summary'] or r['note'] or '')
                 put(h-2,r['note'] or '')
             else:put(4,'No projects yet. See README.md to add one.')
-            put(h-1,msg if time.time()<until else 'Up/down select   r retry this task   R retry all delayed   q quit   fleet.py show JOB to inspect',1)
+            put(h-1,msg if time.time()<until else 'Up/down select   r retry this task   R retry all delayed   u usage   q quit   fleet.py show JOB to inspect',1)
+            if box:
+                lines2=usage(db,time.time());wide=min(w-1,max(map(len,lines2))+4);left=max(0,(w-wide)//2)
+                for i,x in enumerate(['',*lines2,'']):
+                    try:s.addnstr(1+i,left,('  '+clean(x)).ljust(wide),wide,curses.A_REVERSE)
+                    except curses.error:pass
             key=s.getch()
             if key in (113,27):return
+            if key==117:box=not box
             if key==82 or key==114 and rows:      # R leaves held tasks alone: those were stopped for a reason
                 msg=retry(*([rows[pos]['task'] or 0] if key==114 else []));until=time.time()+4
             pos=max(0,pos+(key in (106,curses.KEY_DOWN))-(key in (107,curses.KEY_UP)))
