@@ -1,0 +1,45 @@
+name: Fleet offline checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python3 tools/test_review.py
+      - run: python3 FleetDuo3/tests/test_studio.py
+  arch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Lift Ubuntu's AppArmor limits on nested sandboxes, which Arch does not have
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo aa-status | grep -iE 'bwrap|userns' || true
+          p=/etc/apparmor.d/bwrap-userns-restrict
+          if [ -f "$p" ]; then sudo apparmor_parser -R "$p"; fi
+      - name: Full preflight on Arch with the real CLIs and placeholder logins
+        run: |
+          docker run --rm --privileged -v "$PWD:/src:ro" archlinux:latest bash -euc '
+            pacman -Syu --noconfirm --needed python git bubblewrap github-cli nodejs npm procps-ng which >/dev/null
+            npm install -g --no-audit --no-fund --allow-scripts=@anthropic-ai/claude-code @anthropic-ai/claude-code@2.1.356 @openai/codex@0.179.0
+            useradd -m fleet
+            cp -r /src/FleetDuo3 /home/fleet/app && chown -R fleet /home/fleet/app
+            runuser -u fleet -- bash -euc "
+              cd /home/fleet/app
+              export HOME=/home/fleet
+              mkdir -p ~/.local/state/fleetduo3/claude ~/.local/state/fleetduo3/codex
+              echo {} > ~/.local/state/fleetduo3/claude/.credentials.json
+              echo {} > ~/.local/state/fleetduo3/codex/auth.json
+              bash preflight.sh"'

@@ -1,0 +1,32 @@
+name: Fleet advisory review
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Same-repository PR number. Sends patches to Gemini and DeepSeek and may incur fees.
+        required: true
+        type: number
+permissions:
+  contents: read
+  pull-requests: write
+concurrency:
+  group: fleet-review-${{ inputs.pr }}
+  cancel-in-progress: false
+jobs:
+  review:
+    if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Review patch without executing PR code
+        run: python3 -I tools/review.py
+        env:
+          PR_NUMBER: ${{ inputs.pr }}
+          GH_TOKEN: ${{ github.token }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+          DEEPSEEK_MODEL: ${{ vars.DEEPSEEK_MODEL }}

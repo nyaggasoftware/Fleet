@@ -1,0 +1,201 @@
+"""Integration tests with real Git and SQLite. No real model, sandbox, or network."""
+import unittest,shutil,json
+from unittest.mock import patch
+import test_all as t
+import fleet,store,studio,models,pipeline,intelligence
+
+class Product(t.Case):
+    def setUp(self):
+        super().setUp()
+        self.project(self.repo(),task=None)
+        self.cli('loop','p','Help players find their best round','--hours','6')
+    def test_lenses_and_history(self):
+        self.cli('note','p','feedback','Playback freezes on first load.')
+        with patch.object(pipeline,'sandbox',return_value=(0,b'',b'')),patch.object(models,'edit',return_value=dict(status='skip',title='none',summary='Measure wait time')) as edit:
+            self.tick();self.tick()
+            self.assertEqual(edit.call_count,1)
+            self.assertIn('Playback freezes',edit.call_args.args[-1])
+            self.db.execute('update studio set due=0')
+            self.tick()
+            prompt=edit.call_args.args[-1]
+            self.assertIn('Attention',prompt);self.assertIn('Measure wait time',prompt)
+            self.cli('loop','p','--off');self.tick()
+            self.assertEqual(edit.call_count,2)
+    def test_queued_tasks_first(self):
+        self.cli('task','p','Manual')
+        studio.seed(self.db,self.db.execute('select * from projects').fetchone())
+        self.assertEqual(self.task()['source'],'you')
+    def test_priority_across_projects(self):
+        self.project(self.repo(), name='q', task=None)
+        self.cli('loop', 'q', 'Improve first run')
+        self.db.execute("insert into jobs(task,project,key,github,base,branch,status,created,updated) values(1,'p','p','','a','b','skipped',1,1)")
+        self.cli('task','p','Urgent')
+        with patch.object(pipeline,'run_task') as run:
+            self.tick()
+            self.assertEqual(run.call_args.args[2]['title'], 'Urgent')
+
+    def test_issue_before_discovery_but_after_manual(self):
+        self.project(self.repo(), name='q', task=None)
+        self.db.execute("insert into tasks(project,source,title,body,created) values('q','issue','Bug','',0)")
+        with patch.object(pipeline,'run_task') as run:
+            self.tick()
+            self.assertEqual(run.call_args.args[2]['source'], 'issue')
+            self.cli('task','q','Urgent')
+            self.tick()
+            self.assertEqual(run.call_args.args[2]['source'], 'you')
+
+    def test_no_discovery_when_budget_exhausted(self):
+        store.put(self.db, 'max_calls_day', 1)
+        self.tick()
+        self.assertIsNone(self.task())
+
+    def test_patch(self):
+        def edit(db,j,repo,prompt):
+            (repo/'app.py').write_text('x = 42\n')
+            return dict(status='changed',title='Improve',summary='New')
+        with patch.object(pipeline,'sandbox',return_value=(0,b'',b'')),patch.object(models,'edit',edit),patch.object(models,'review',return_value=dict(verdict='APPROVE',reasons='OK')):
+            self.tick();j=self.job()
+            self.assertEqual(j['status'],'awaiting')
+            self.assertIn('First visit',self.cli('brain','--once'))
+            self.db.execute('update studio set due=0')
+            self.tick();self.assertEqual(j['id'],self.job()['id'])
+            out=t.TMP/'studio.patch'
+            self.cli('export',j['id'],j['sha'],out)
+            self.assertIn(b'+x = 42',out.read_bytes())
+    def test_new_project_improves_itself_without_a_goal_or_task(self):
+        self.cli('remove','p');self.cli('add','n','--path',self.repo(),'--test','true','--ai-ok')
+        studio.seed(self.db,self.db.execute('select * from projects').fetchone())
+        self.assertIn(studio.GOAL,self.task()['body']);self.assertEqual(self.task()['status'],'queued')
+        goal=lambda:self.db.execute('select goal,hours,enabled from studio').fetchone()[:]
+        self.cli('loop','n','Help players');self.assertEqual(self.task()['status'],'cancelled');self.cli('loop','n','--off');self.cli('loop','n','--hours','6');self.assertEqual(goal(),('Help players',6,1))
+    def test_twenty(self):
+        for i in range(19):
+            self.db.execute('insert into projects values(?,?,?,?,?,?,?)',(str(i),'demo',None,str(i),'true','[]',i))
+            self.cli('loop',i,'Improve')
+        for r in self.db.execute('select * from projects').fetchall():
+            studio.seed(self.db,r);studio.seed(self.db,r)
+        self.assertEqual(self.db.execute('select count(*) from tasks').fetchone()[0],20)
+    def test_event_accounting(self):
+        def fake(*a,**kw):
+            (kw['rw'][1][0]/'answer.json').write_text(json.dumps(dict(verdict='HOLD',reasons='test')))
+            return 0,(b'{"type":"turn.completed","usage":{"input_tokens":7,"cached_input_tokens":3,"output_tokens":2}}\n'*2),b''
+        with patch.object(models,'sandbox',fake),patch.object(models,'tool',return_value=(['demo'],[])):
+            models.review(self.db,42,t.TMP,t.TMP/'io','test')
+        self.assertEqual(tuple(self.db.execute('select input,cached,output from calls').fetchone()),(8,6,4))
+        self.assertEqual(self.db.execute('select count(*) from events').fetchone()[0],2)
+    def test_claude_defaults_to_opus_at_medium_effort(self):
+        with patch.object(models,'sandbox',return_value=(1,b'{}',b'')) as box,patch.object(models,'tool',return_value=(['claude'],[])):
+            with self.assertRaises(models.Failed):models.edit(self.db,1,t.TMP,'x')
+        argv=box.call_args.args[0]
+        self.assertEqual([argv[argv.index(f)+1] for f in ('--model','--effort')],['opus','medium'])
+        self.assertFalse({'--max-budget-usd','--max-turns'}&set(argv))
+    def test_rollback(self):
+        with patch.object(pipeline,'sandbox',return_value=(0,b'',b'')),patch.object(models,'edit',return_value=dict(status='skip',title='none',summary='skip')):
+            self.tick()
+        j=self.job()
+        real=store.update
+        def crash(db,table,*args,**kw):
+            if table=='tasks':raise OSError('injected crash')
+            return real(db,table,*args,**kw)
+        with patch.object(store,'update',crash),self.assertRaises(OSError):
+            fleet.terminal(self.db,j,'published','done')
+        self.assertEqual(self.job()['status'],'skipped')
+    def test_publishing_lock(self):
+        with patch.object(pipeline,'sandbox',return_value=(0,b'',b'')),patch.object(models,'edit',return_value=dict(status='skip',title='none',summary='skip')):
+            self.tick()
+        j=self.job();store.update(self.db,'jobs',j['id'],status='publishing')
+        with self.assertRaises(SystemExit):self.cli('reject',j['id'],'stop')
+        self.assertEqual(self.job()['status'],'publishing')
+
+class Intelligence(t.Case):
+    def setUp(self):
+        super().setUp()
+        self.repo_path = self.repo()
+        self.project(self.repo_path,task=None)
+        self.cli('loop','p','Private project goal')
+        self.env = patch.dict(t.os.environ, GEMINI_API_KEY='dummy-google', DEEPSEEK_API_KEY='dummy-deep')
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.calls = []
+        self.cli('intelligence','p','--topic','public question','--source','app.py')
+        self.config = self.db.execute('select * from intelligence').fetchone()
+
+    def respond(self, host, path, headers, data):
+        self.calls.append((host,data))
+        if host.startswith('generativelanguage'):
+            return 200,dict(steps=[dict(type='model_output',content=[dict(type='text',text='Measure friction',
+                        annotations=[dict(type='url_citation',url='https://example.org/study')])])])
+        return 200,dict(choices=[dict(finish_reason='stop',message=dict(content='x = 42'))],usage=dict(total_tokens=123))
+
+    def test_pipeline(self):
+        def refine(db,j,repo,prompt):
+            self.assertIn('example.org/study', prompt)
+            self.assertIn('x = 42',prompt)
+            self.assertEqual((repo/'app.py').read_text(), 'x = 0\n')
+            (repo/'app.py').write_text('x = 43\n')
+            return dict(status='changed',title='Improve',summary='New')
+        with patch.object(intelligence,'post',self.respond), patch.object(pipeline,'sandbox',return_value=(0,b'',b'')), patch.object(models,'edit',refine), patch.object(models,'review',return_value=dict(verdict='APPROVE',reasons='OK')) as review:
+            self.tick()
+        self.assertEqual(self.job()['status'],'awaiting',self.job()['note'])
+        self.assertIn('+x = 43', review.call_args.args[-1])
+        self.assertNotIn('example.org/study', review.call_args.args[-1])
+        self.assertEqual(len(self.calls),2)
+        self.assertNotIn('Private project', str(self.calls[0]))
+        self.assertIn('x = 0', str(self.calls[1]))
+        self.assertIn('123',self.cli('usage'))
+
+    def test_cache_quota_and_opt_out(self):
+        self.cli('intelligence','p','--source','app.py','--requests',1)
+        cfg = self.db.execute('select * from intelligence').fetchone()
+        with patch.object(intelligence,'post',self.respond):
+            for _ in range(2): self.assertTrue(intelligence.ask(self.db,cfg,1,'draft','hello',60))
+            self.assertFalse(intelligence.ask(self.db,cfg,2,'draft','new',60))
+            self.cli('intelligence','p','--off')
+            self.assertFalse(intelligence.ask(self.db,cfg,3,'draft','hello',60))
+        self.assertEqual(len(self.calls),1)
+
+    def test_memory_is_project_scoped(self):
+        self.project(self.repo(),name='q',task='Other')
+        for name in ['p','q']:
+            self.cli('task',name,'Fix')
+            for i in range(8):
+                self.db.execute("""insert into jobs(task,project,key,github,base,branch,status,created,updated,title)
+                    values(?,?,?,'','a','b','rejected',1,1,?)""",(self.task()['id'],name,name,name+'-idea'+str(i)))
+        with patch.object(intelligence,'post',self.respond):
+            for _ in range(2):
+                d = intelligence.prepare(self.db,dict(name='p'),dict(source='you',title='Fix',body=''),self.repo_path,90)
+                self.assertEqual(d['memory'],'x = 42')
+        self.assertIn('p-idea0',str(self.calls[0]))
+        self.assertNotIn('q-idea',str(self.calls))
+        self.assertEqual(len(self.calls),2)
+
+    def test_private_files(self):
+        self.assertFalse(intelligence.allowed('../a.py'))
+        self.assertFalse(intelligence.allowed('.git/a.py'))
+        self.assertFalse(intelligence.allowed('.env'))
+        self.commit(self.repo_path,{'secret.py':b'password="a-long-private-string"','link.py':b'harmless'})
+        (self.repo_path/'link.py').unlink()
+        (self.repo_path/'link.py').symlink_to('app.py')
+        self.assertEqual(intelligence.excerpts(self.repo_path,['secret.py','link.py'],'fix'),{})
+        with patch.object(intelligence,'post') as post:
+            self.assertFalse(intelligence.ask(self.db,self.config,1,'draft','dummy-google',30))
+            post.assert_not_called()
+
+    def test_quota_errors_and_missing_citations(self):
+        with patch.object(intelligence,'post',return_value=(429,{})) as post:
+            for topic in ['one','two']:
+                self.assertFalse(intelligence.ask(self.db,self.config,1,'research',topic,30))
+            self.assertEqual(post.call_count,1)
+        with patch.object(intelligence,'post',return_value=(200,dict(steps=[]))):
+            self.assertEqual(intelligence.generate('research','g','key','topic')[0],'uncited')
+
+    def test_failure_keeps_editor(self):
+        with patch.object(intelligence,'post',side_effect=TimeoutError('dummy-deep')), patch.object(pipeline,'sandbox',return_value=(0,b'',b'')), patch.object(models,'edit',return_value=dict(status='skip',title='Skip',summary='No change')) as edit:
+            self.tick()
+        self.assertEqual(self.job()['status'],'skipped')
+        self.assertNotIn('dummy-deep',self.cli('intelligence','p'))
+        self.assertEqual(edit.call_count,1)
+
+if __name__=='__main__':
+    try:unittest.main(verbosity=2)
+    finally:shutil.rmtree(t.TMP,ignore_errors=True)
