@@ -1,6 +1,7 @@
 """Integration tests with real Git and SQLite. No real model, sandbox, or network."""
 import unittest,shutil,json
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import patch,MagicMock
 import test_all as t
 import fleet,store,studio,models,pipeline,intelligence
 
@@ -9,6 +10,28 @@ class Product(t.Case):
         super().setUp()
         self.project(self.repo(),task=None)
         self.cli('loop','p','Help players find their best round','--hours','6')
+    def test_retry_keys(self):
+        later=t.time.time()+9999
+        for i,state in enumerate(['queued','queued','held','proposed'],901):
+            self.db.execute("insert into tasks(id,project,source,title,body,created,status,tries,next_at) values(?,'p','you','x','x',0,?,2,?)",(i,state,later))
+        self.db.execute("insert into jobs(task,project,key,github,base,branch,status,created,updated) select 903,name,key,'','b','b','held',0,0 from projects")
+        def press(*keys):
+            s=MagicMock();s.getmaxyx.return_value=(24,100);s.getch.side_effect=[*map(ord,keys),ord('q')]
+            with patch.object(studio.curses,'wrapper',lambda ui:ui(s)),patch.object(studio.curses,'curs_set'),patch.object(studio.curses,'has_colors',return_value=False):
+                studio.board(self.db,SimpleNamespace(once=False))
+            self.assertEqual(self.db.execute('pragma query_only').fetchone()[0],1)
+            self.db.execute('pragma query_only=off')
+            return [(r['status'],r['tries'],r['next_at']==0) for r in self.db.execute('select * from tasks where id>900 order by id')]
+        wait,ready=('queued',2,False),('queued',0,True)
+        self.assertEqual(press('j'),[wait,wait,('held',2,False),('proposed',2,False)])
+        self.assertEqual(press('R'),[ready,ready,('held',2,False),('proposed',2,False)])
+        self.assertEqual(press('r'),[ready,ready,ready,('proposed',2,False)])
+        self.db.execute("insert into baselines select key,'b','c',0,'' from projects")
+        failed=lambda:self.db.execute('select count(*) from baselines').fetchone()[0]
+        self.assertEqual((store.requeue(self.db,904),failed()),(0,1))      # not retryable, so its project's failed baseline stays
+        self.assertEqual((store.requeue(self.db,901),failed()),(1,0))
+        self.db.execute("update tasks set status='cancelled' where id=903")
+        self.assertEqual(press('r')[2][0],'cancelled');self.cli('retry',903);self.assertEqual(press()[2][0],'queued')
     def test_lenses_and_history(self):
         self.cli('note','p','feedback','Playback freezes on first load.')
         with patch.object(pipeline,'sandbox',return_value=(0,b'',b'')),patch.object(models,'edit',return_value=dict(status='skip',title='none',summary='Measure wait time')) as edit:

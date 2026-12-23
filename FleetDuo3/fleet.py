@@ -351,8 +351,7 @@ def new_task(db, a):
                              (a.name, a.text.splitlines()[0][:200], a.text, time.time())).lastrowid)
 
 def retry(db, a):
-    db.execute('delete from baselines where ok=0 and key=(select p.key from projects p join tasks t on t.project=p.name where t.id=?)', (a.task,))
-    if not db.execute("update tasks set status='queued',tries=0,next_at=0 where id=? and status in ('queued','held','skipped','cancelled')", (a.task,)).rowcount:
+    if not store.requeue(db, a.task, cancelled=True):
         fail('no waiting or held task with that number')
 
 def remove(db, a):
@@ -378,7 +377,7 @@ def main(argv=None):
         A('--requests', type=int, default=12, help='total extra API requests per 24 hours'),
         A('--off', action='store_true'))
     cmd('note',studio.remember,'add product evidence',A('name'),A('kind',choices=['research','feedback','idea','metric']),A('text'))
-    cmd('brain',studio.board,'read-only dashboard',A('--once',action='store_true'))
+    cmd('brain',studio.board,'live dashboard with retry keys',A('--once',action='store_true'))
     cmd('reconcile',reconcile,'check interrupted publication',A('job',type=int),A('sha'))
     cmd('doctor', doctor, 'check tools, logins and isolation')
     cmd('set', setting, 'change a setting', A('key'), A('value'))
