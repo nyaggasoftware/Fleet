@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """FleetDuo 3: turns product briefs and tasks into tested, reviewed proposals. Codex decides what ships, unless you set auto to pr or off."""
-import argparse, json, os, re, shutil, signal, sys, time
+import argparse, json, os, re, shutil, signal, sys, time, urllib.request
 from pathlib import Path
 import intelligence, models, pipeline, store, studio, sqlite3
 from box import run, sandbox, tool, wipe, Failed
@@ -329,7 +329,11 @@ def doctor(db, a):
     check('claude', lambda: version('claude', (2, 1, 248)))
     check('codex', lambda: version('codex', (0, 179, 0)))
     check('codex inner sandbox', nested)
-    check('claude login', lambda: login(store.CLAUDE_CFG/'.credentials.json', f'CLAUDE_CONFIG_DIR={store.CLAUDE_CFG} claude'))
+    def through(url):
+        req = urllib.request.Request(models.gateway(url).rstrip('/') + '/v1/models', headers={'Authorization': 'Bearer ' + models.gateway_key()})
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=15): return url + ' accepts the key'
+    if url := store.get(db, 'claude_base_url'): check('claude gateway', lambda: through(url))
+    else: check('claude login', lambda: login(store.CLAUDE_CFG/'.credentials.json', f'CLAUDE_CONFIG_DIR={store.CLAUDE_CFG} claude'))
     check('codex login', lambda: login(store.CODEX_CFG/'auth.json', f'CODEX_HOME={store.CODEX_CFG} codex login'))
     for p in db.execute('select * from projects where github is not null').fetchall():
         for who in dict.fromkeys(pipeline.accounts(db, p['name'])):
@@ -341,6 +345,7 @@ def setting(db, a):
     if a.key not in store.DEFAULTS: fail('settings: ' + ', '.join(store.DEFAULTS))
     if a.key == 'auto' and a.value not in ('merge', 'pr', 'off'): fail('auto is merge, pr or off')
     if a.key == 'low_effort' and a.value not in ('on', 'off'): fail('low_effort is on or off')
+    if a.key == 'claude_base_url' and a.value: models.gateway(a.value)
     if a.key == 'login':      # only for projects added from now on
         db.execute('insert or ignore into accounts(project,agent,login) select name,1,? from projects where github is not null', (store.get(db, 'login'),))
     store.put(db, a.key, type(store.DEFAULTS[a.key])(a.value))

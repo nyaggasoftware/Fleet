@@ -121,6 +121,22 @@ class Product(t.Case):
         argv=box.call_args.args[0]
         self.assertEqual([argv[argv.index(f)+1] for f in ('--model','--effort')],['opus','medium'])
         self.assertFalse({'--max-budget-usd','--max-turns'}&set(argv))
+    def test_claude_gateway(self):
+        for bad in ('http://example.com','ftp://127.0.0.1','https://u:p@example.com','localhost:8317'):
+            with self.assertRaises(SystemExit):self.cli('set','claude_base_url',bad)
+        self.cli('set','claude_base_url','http://127.0.0.1:8317')
+        key=store.CLAUDE_CFG/'gateway-key'
+        with patch.object(models,'sandbox',return_value=(1,b'{}',b'')) as box,patch.object(models,'tool',return_value=(['claude'],[])):
+            def refused(why):
+                with self.assertRaisesRegex(models.Failed,why):models.edit(self.db,1,t.TMP,'x')
+            refused('no gateway key')
+            key.write_text('sk-secret\n');key.chmod(0o644);refused('chmod 600')
+            box.assert_not_called()
+            key.chmod(0o600);refused('Claude failed')
+            self.assertEqual(box.call_args.kwargs['env']['ANTHROPIC_BASE_URL'],'http://127.0.0.1:8317')
+            self.assertIn('gateway-key',box.call_args.args[0][2]);self.assertNotIn('sk-secret',str(box.call_args))
+            self.cli('set','claude_base_url','');refused('Claude failed')
+            self.assertEqual(box.call_args.args[0][0],'claude');self.assertNotIn('ANTHROPIC_BASE_URL',box.call_args.kwargs['env'])
     def test_rollback(self):
         with patch.object(pipeline,'sandbox',return_value=(0,b'',b'')),patch.object(models,'edit',return_value=dict(status='skip',title='none',summary='skip')):
             self.tick()

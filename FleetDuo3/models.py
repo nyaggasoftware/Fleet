@@ -1,5 +1,5 @@
 """The two model calls. Each runs in a sandbox that holds only its own login."""
-import json, os, stat, time
+import json, os, stat, time, urllib.parse
 import store
 from box import sandbox, tool, wipe, Failed
 
@@ -43,13 +43,34 @@ def claude_argv(exe, model, effort, usd):
             '--permission-mode', 'dontAsk', '--tools', tools, '--allowedTools', tools,
             '--disallowedTools', 'Read(//cfg/**),Edit(//cfg/**),Write(//cfg/**),Read(//proc/**)']
 
+def gateway(url):
+    """A proxy such as CLIProxyAPI. Plain http would show the key to the network, so it only works on this computer."""
+    u = urllib.parse.urlsplit(url)
+    if u.username or u.query or u.fragment or not u.hostname or not (u.scheme == 'https' or u.scheme == 'http' and u.hostname in ('127.0.0.1', '::1', 'localhost')):
+        raise Failed('claude_base_url needs https, or http on 127.0.0.1')
+    return url
+
+def gateway_key():
+    f = store.CLAUDE_CFG/'gateway-key'
+    if not f.is_file(): raise Failed(f'no gateway key. Put it in {f}')
+    if f.stat().st_mode & 0o077: raise Failed(f'other users can read the gateway key. Run: chmod 600 {f}')
+    key = f.read_text().strip()
+    if not key or len(key.split()) != 1: raise Failed(f'{f} must hold one key and nothing else')
+    return key
+
 def edit(db, job, repo, prompt):
     exe, ro = tool('claude')
     model = store.get(db, 'claude_model')
+    argv, env = claude_argv(exe, model, store.get(db, 'claude_effort'), store.get(db, 'max_usd_call')), {}
+    if url := store.get(db, 'claude_base_url'):
+        gateway_key()
+        env = {'ANTHROPIC_BASE_URL': gateway(url)}
+        # Read inside the sandbox: a key in bwrap's arguments would show in ps.
+        argv = ['/bin/sh', '-c', 'ANTHROPIC_AUTH_TOKEN="$(cat /cfg/gateway-key)" exec "$@"', 'sh', *argv]
     def go(usage):
-        code, out, err = sandbox(claude_argv(exe, model, store.get(db, 'claude_effort'), store.get(db, 'max_usd_call')), repo, writable=True, net=True, timeout=1800,
+        code, out, err = sandbox(argv, repo, writable=True, net=True, timeout=1800,
             stdin=prompt.encode(), rw=[(store.CLAUDE_CFG, '/cfg')], ro=[*ro, (repo/'.git', '/work/.git')],
-            env={'CLAUDE_CONFIG_DIR': '/cfg', 'DISABLE_AUTOUPDATER': '1', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC': '1'})
+            env={'CLAUDE_CONFIG_DIR': '/cfg', 'DISABLE_AUTOUPDATER': '1', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC': '1', **env})
         try: obj = json.loads(out)
         except ValueError: raise Failed('Claude failed: ' + (err or out).decode(errors='replace')[-400:])
         if not isinstance(obj, dict): raise Failed('Claude returned an unexpected answer')
