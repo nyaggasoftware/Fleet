@@ -296,8 +296,11 @@ class Intelligence(t.Case):
         self.cli('intelligence','p','--source','app.py','--implement');self.cli('loop','p','--off')
         self.project(self.repo(),name='q');self.cli('set','max_calls_day',5);self.cli('set','jobs_per_tick',5)
         self.db.execute("insert into calls(job,provider,model,started) values(0,'claude','m',?)",(t.time.time(),))
-        with patch.object(pipeline.multiprocessing,'get_context') as ctx:pipeline._start(self.db,lambda *_:None,[])
-        self.assertEqual([c.kwargs['args'][2]['name'] for c in ctx.return_value.Process.call_args_list],['q'])
+        def started():
+            with patch.object(pipeline.multiprocessing,'get_context') as ctx:pipeline._start(self.db,lambda *_:None,[])
+            return [c.kwargs['args'][2]['name'] for c in ctx.return_value.Process.call_args_list]
+        self.assertEqual(started(),['q'])
+        self.db.execute("update tasks set status='done'");self.cli('loop','q');self.assertEqual(started(),['q'])      # nobody queued work, so q finds its own in a later round
 
     def test_flash_and_pro_stay_different_models(self):
         with patch.dict(t.os.environ,DEEPSEEK_MODEL='deepseek-v4-pro'):

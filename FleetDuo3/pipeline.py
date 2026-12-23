@@ -449,7 +449,7 @@ def _start(db, say, workers):
         for name, p in list(pending.items()):
             if full(): return started
             try:
-                if broke(name): everyone.pop(name); say(f'{name}: not enough of the daily CLI limit left for one job'); continue
+                if broke(name): del everyone[name], pending[name]; say(f'{name}: not enough of the daily CLI limit left for one job'); continue
                 if busy[name] >= agents: continue
                 if source == 'studio': studio.seed(db, p)
                 task = db.execute(f"""select * from tasks where project=? and source=? and status='queued' and next_at<=?
@@ -468,7 +468,7 @@ def _start(db, say, workers):
                         say(f"{name}: {free[name][0]}: {printable(str(e), 300)}"); free[name] = [x for x in free[name] if x != free[name][0]]
                 if not free[name]: everyone.pop(name); continue
             except Exception as e:        # one broken project must not stop the others
-                pending.pop(name, None); everyone.pop(name)
+                pending.pop(name, None); everyone.pop(name, None)
                 say(f"{name}: {printable(str(e), 300)}"); continue
             started += 1; busy[name] += 1; claimed.add(task['id'])
             launch(run_task, p, task, base, api, prs[name][1], free[name].pop(0))
