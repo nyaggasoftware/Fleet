@@ -23,6 +23,7 @@ steps = json.loads((cfg/'script').read_text()); step = steps[min(n, len(steps)-1
 step = next((v for k, v in step.get('by', {}).items() if k in prompt.splitlines()), step)
 with log.open('a') as f: f.write(json.dumps(dict(prompt=prompt, env=sorted(os.environ), root=sorted(os.listdir('/work')))) + '\\n')
 if step.get('sleep'): time.sleep(step['sleep'])
+if step.get('says'): print(json.dumps(dict(type='error', message=step['says'])))
 if step.get('crash'): sys.exit('quota exceeded')
 for name, body in step.get('files', {}).items():
     p = pathlib.Path('/work', name); p.parent.mkdir(parents=True, exist_ok=True); p.write_bytes(body.encode('latin-1'))
@@ -339,6 +340,10 @@ class CodexOut(Case):
         self.later(); self.assertEqual((self.job()['status'], self.calls()), ('awaiting', ['claude'] + ['codex']*3))
         seen = self.log(store.CODEX_CFG)[0]; self.assertIn('+x = 1', seen['prompt'])
         fleet.autopilot(self.db, lambda s: None); self.assertEqual(((self.r/'app.py').read_text(), self.job()['status']), ('x = 1\n', 'merged'))
+    def test_the_note_keeps_what_codex_said_not_its_warnings(self):
+        self.r = self.repo(); self.project(self.r)
+        self.script([dict(files={'app.py': 'x = 1\n'})], [dict(crash=True, says='Usage limit. Try again at 3:37 AM.')]); self.tick()
+        self.assertEqual(self.job()['status'], 'unreviewed'); self.assertIn('Try again at 3:37 AM.', self.job()['note']); self.assertNotIn('quota exceeded', self.job()['note'])
     def test_late_verdicts_are_obeyed(self):
         for verdict, job, task in (('REVISE', 'rejected', 'queued'), ('HOLD', 'held', 'held')):
             self.setUp(); self.out(); store.put(self.db, 'jobs_per_tick', 2)
