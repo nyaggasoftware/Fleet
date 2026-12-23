@@ -2,6 +2,14 @@
 import curses, time, json, re, shutil, sqlite3
 import store
 
+DESIGN="""Work as the project's senior graphic and interface designer. Pick the one visible surface people meet first that looks most generic:
+the terminal interface, the app or web interface, a bot's messages and cards, the README, a logo or a banner. Give it a deliberate look that fits this project and nothing else.
+- First write down the project's palette, type or box style, spacing and one signature motif, in the code or a short DESIGN.md. Reuse them if they exist, so every surface belongs together.
+- Terminal: real layout and hierarchy, aligned columns, restrained colour, clear states for empty, busy and error. Keep it readable without colour and at 80 columns.
+- App or web: hierarchy, spacing, contrast, keyboard focus and phone width before decoration. No default purple gradients, emoji as icons or identical card grids.
+- Artwork: hand-written SVG only, because binary files are refused. Logos must read at 16 pixels and in one colour. README images need alt text and must work on light and dark pages.
+- Never copy another product's artwork. Never pass off made-up images as real screenshots or real game art: draw game visuals from the project's own data.
+Do not change what the product does. Test what can be tested, such as valid SVG, width limits and output without colour. Say in the summary what a person should look at."""
 LENSES=[
  ('First visit','Walk through the first use. Where does the user hesitate before getting a useful result?'),
  ('Attention','Test a clearer hook that states a concrete benefit. Preserve accuracy and measure follow-through.'),
@@ -12,6 +20,7 @@ LENSES=[
  ('Accessibility','Look for barriers to keyboard use, comprehension or reading output.'),
  ('Alternatives','Compare the workflow with a manual alternative or a supplied competitor observation. Do not invent facts.'),
  ('Performance','Find avoidable work in a real user journey and propose a reproducible performance check.'),
+ ('Design',DESIGN),
  ('Wildcard','Challenge an assumption behind the product. Consider deleting friction or combining existing features.')]
 SCHEMA="""
 CREATE TABLE IF NOT EXISTS studio(project TEXT PRIMARY KEY REFERENCES projects(name) ON DELETE CASCADE,

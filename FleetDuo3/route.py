@@ -5,7 +5,7 @@ LADDER = ('DeepSeek Flash', 'DeepSeek Pro', 'Claude')      # a failure moves one
 LEVELS = ('routine', 'moderate', 'complex')
 WINDOW = 100
 HARD = re.compile(r'(?i)\b(architect\w*|redesign\w*|re-?writ(?:e|es|ing)|refactor\w*|migrat\w*|concurren\w*|race condition\w*|deadlock\w*|security|authenticat\w*|encrypt\w*|protocol\w*)\b')
-LENS = {'Invention': 2, 'Wildcard': 2, 'Alternatives': 2, 'Power user': 1, 'Performance': 1}      # open-ended ideas need judgement, the rest are small fixes
+LENS = {'Design': 2, 'Invention': 2, 'Wildcard': 2, 'Alternatives': 2, 'Power user': 1, 'Performance': 1}      # open-ended ideas need judgement, the rest are small fixes
 
 def difficulty(task, failures=0):
     """0 routine, 1 moderate, 2 complex. shortcut: reads words and length, not the code. Use outcomes per editor once there are enough."""

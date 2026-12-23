@@ -393,7 +393,7 @@ class Intelligence(t.Case):
     def test_routing(self):
         def level(title,body='',source='you',failures=0):return route.difficulty(dict(title=title,body=body,source=source),failures)
         self.assertEqual([level('Fix typo'),level('Add it','x'*900),level('Redesign storage'),level('Fix typo',failures=1),level('Fix typo',failures=9)],[0,1,2,1,2])
-        self.assertEqual([level(l+' / cycle 3',source='studio') for l,_ in studio.LENSES],[0,0,2,0,0,1,0,2,1,2])
+        self.assertEqual([level(l+' / cycle 3',source='studio') for l,_ in studio.LENSES],[0,0,2,0,0,1,0,2,1,2,2])
         self.db.execute('delete from edit_log')
         picked=[route.choose(self.db,i,0) for i in range(100)]
         self.assertEqual([picked.count(e) for e in route.LADDER],[50,10,40])
