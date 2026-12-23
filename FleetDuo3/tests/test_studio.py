@@ -46,8 +46,13 @@ class Product(t.Case):
         for part in ('$4.00 at API prices, 2 calls','Last hour $1.00   Codex 1 calls','after $8.00. Now at about 50%','####'):self.assertIn(part,text)
         job(5,limit);call(5,50,0,0)                           # a new limit soon after work that succeeded
         self.assertIn('after $4.00. Now at about 100%','\n'.join(studio.usage(self.db,now)))
+        with patch.object(self,'db',store.connect()):
+            self.db.execute('delete from calls');self.db.execute('delete from jobs')
+            job(1,limit);call(1,90000,12);call(1,86500,0,0)
+            job(2,'Claude failed: (429) rate_limit_error');call(2,60,0,0)      # a day later, through a proxy, with nothing in between
+            self.assertNotIn('$12.00','\n'.join(studio.usage(self.db,now)));self.db.close()
         for i in range(6,20):job(i,p='q'+str(i));call(i,10,1)
-        self.assertIn('3 more projects     $   3.00','\n'.join(studio.usage(self.db,now)))
+        self.assertIn('3 more projects     $   2.00','\n'.join(studio.usage(self.db,now)))
     def test_lenses_and_history(self):
         self.cli('note','p','feedback','Playback freezes on first load.')
         with patch.object(pipeline,'sandbox',return_value=(0,b'',b'')),patch.object(models,'edit',return_value=dict(status='skip',title='none',summary='Measure wait time')) as edit:

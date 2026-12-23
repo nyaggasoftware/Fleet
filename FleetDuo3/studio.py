@@ -74,12 +74,12 @@ def usage(db,now):
     window=5*3600
     used,calls=spent(now-window,now)
     hits=[r[0] for r in db.execute("""select max(c.started) from jobs j join calls c on c.job=j.id and c.provider='claude' and c.ok=0
-        where j.status='error' and j.note like '%hit your 5-hour limit%' group by j.id order by 1 desc""")]
+        where j.status='error' and (j.note like '%hit your 5-hour limit%' or j.note like '%rate_limit_error%') group by j.id order by 1 desc""")]
     out=[f'CLAUDE, LAST 5 HOURS   ${used:.2f} at API prices, {calls} calls',f'Last hour ${spent(now-3600,now)[0]:.2f}   Codex {spent(now-window,now,"codex")[1]} calls']
     if hits:
         # Retries that keep failing are the same limit. A call that worked in between means a new one.
         worked=db.execute("select coalesce(max(started),0) from calls where provider='claude' and ok=1 and started<?",(hits[0],)).fetchone()[0]
-        first=min(t for t in hits if t>worked);full=spent(first-window,first)[0]
+        first=min(t for t in hits if t>max(worked,hits[0]-window));full=spent(first-window,first)[0]
         when=time.strftime('%d %b %H:%M',time.localtime(first))
         out.append(f'Limit last hit {when} after ${full:.2f}'+(f'. Now at about {100*used/full:.0f}% of that' if full else ''))
     else:out.append('No 5-hour limit hit yet, so there is nothing to compare with')
