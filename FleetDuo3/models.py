@@ -54,8 +54,8 @@ def gateway_key():
     f = store.CLAUDE_CFG/'gateway-key'
     if f.is_symlink() or not f.is_file(): raise Failed(f'no gateway key. Put it in {f}')
     if f.stat().st_mode & 0o077: raise Failed(f'other users can read the gateway key. Run: chmod 600 {f}')
-    key = f.read_text().strip()
-    if not key or len(key.split()) != 1: raise Failed(f'{f} must hold one key and nothing else')
+    key = f.read_text(errors='replace').rstrip('\n')      # exactly what $(cat) gives inside the sandbox
+    if not key or not all('!' <= c <= '~' for c in key): raise Failed(f'{f} must hold one key and nothing else')
     return key
 
 def edit(db, job, repo, prompt):

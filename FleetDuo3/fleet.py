@@ -337,7 +337,7 @@ def doctor(db, a):
             try: ok = isinstance(json.loads(r.read(5_000_000))['data'], list)
             except (ValueError, KeyError, TypeError): ok = False
         if not ok: raise Failed(url + ' did not answer like an Anthropic API')
-        return url + ' accepts the key'
+        return url + ' lists its models'
     if url := store.get(db, 'claude_base_url'): check('claude gateway', lambda: through(url))
     else: check('claude login', lambda: login(store.CLAUDE_CFG/'.credentials.json', f'CLAUDE_CONFIG_DIR={store.CLAUDE_CFG} claude'))
     check('codex login', lambda: login(store.CODEX_CFG/'auth.json', f'CODEX_HOME={store.CODEX_CFG} codex login'))

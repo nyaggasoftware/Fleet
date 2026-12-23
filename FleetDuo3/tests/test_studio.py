@@ -172,6 +172,12 @@ class Product(t.Case):
         with patch.object(models,'sandbox',return_value=(1,b'{}',b'')) as box,patch.object(models,'tool',return_value=(['claude'],[])):
             with self.assertRaises(models.Failed):models.edit(self.db,1,t.TMP,'x')
             script=box.call_args.args[0][2]
+            for bad in ('sk-secret\r\n','two keys',''):
+                key.write_text(bad)
+                with self.assertRaisesRegex(models.Failed,'one key'):models.edit(self.db,1,t.TMP,'x')
+            key.write_text('sk-secret\n')
+            got=t.subprocess.run(['/bin/sh','-c',script.replace('/cfg/gateway-key',str(key)),'sh','printenv','ANTHROPIC_AUTH_TOKEN'],capture_output=True,text=True)
+            self.assertEqual(got.stdout,'sk-secret\n')
             key.rename(key.with_name('real'));key.symlink_to(key.with_name('real'))
             with self.assertRaisesRegex(models.Failed,'no gateway key'):models.edit(self.db,1,t.TMP,'x')
         self.assertNotEqual(t.subprocess.run(['/bin/sh','-c',script.replace('/cfg/gateway-key','/nonexistent'),'sh','true'],stderr=t.subprocess.DEVNULL).returncode,0)
