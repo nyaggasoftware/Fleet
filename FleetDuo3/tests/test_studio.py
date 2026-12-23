@@ -331,10 +331,10 @@ class Intelligence(t.Case):
         self.assertEqual((edits,log[-1],self.job()['status']),([],(3,'DeepSeek Pro'),'awaiting'))
 
     def test_a_late_revision_goes_back_to_its_editor_once(self):
-        def late():
+        def late(*end):
             self.db.execute('update jobs set updated=updated-7200')
             with patch.object(models,'review',return_value=dict(verdict='REVISE',reasons='Handle negatives. '+'y'*400+' End.')):self.tick()
-            self.assertEqual((self.job()['status'],self.task()['status']),('rejected','queued'))
+            self.assertEqual((self.job()['status'],self.task()['status']),end or ('rejected','queued'))
         away=lambda *a:(_ for _ in ()).throw(models.Unavailable('limit'))
         def run(replies):
             self.cli('intelligence','p','--source','app.py','--implement');asked=[]
@@ -345,6 +345,7 @@ class Intelligence(t.Case):
         asked=run([self.replacement(1,2)]);self.assertEqual([m for m,_ in asked],['deepseek-flash'])
         self.assertIn('End.',asked[0][1]);self.assertIn('turned down',asked[0][1]);late()
         self.assertEqual([m for m,_ in run([self.replacement(2,3)])],['deepseek-v4-pro'])      # one correction was enough
+        late('held','held')      # three edits are the limit, also across late reviews
 
     def test_a_persons_request_goes_to_claude_even_without_the_patch(self):
         for patch_left in (True,False):
@@ -361,6 +362,27 @@ class Intelligence(t.Case):
         with patch.object(intelligence,'generate',generate),patch.object(pipeline,'test',return_value=(True,'')),patch.object(models,'edit',return_value=dict(status='skip',title='',summary='No')) as claude:
             pipeline.run_task(self.db,p,self.task(),base,None,['Secret merger plan'],'',lambda s:None)
         self.assertTrue(asked);self.assertNotIn('Secret merger',str(asked));self.assertIn('Secret merger',claude.call_args.args[-1])
+
+    def test_a_clash_saved_while_deepseek_was_writing_goes_to_claude(self):
+        real=intelligence.implement
+        def slow(db,name,repo,advice):
+            got=real(db,name,repo,advice);p=db.execute('select * from projects').fetchone()
+            db.execute("insert into tasks(id,project,source,ref,title,body,created) values(900,'p','you','z','Other','',0)")
+            db.execute("insert into jobs(task,project,key,github,base,branch,status,created,updated) values(900,'p',?,'','b','x','awaiting',0,0)",(p['key'],))
+            db.execute("insert into carry values(900,?,0)",(b'diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-x = 0\n+x = 9\n',));return got
+        with patch.object(intelligence,'implement',slow):
+            self.cli('intelligence','p','--source','app.py','--implement')
+            with patch.object(intelligence,'generate',return_value=('ok',self.replacement(0,5),1)),patch.object(pipeline,'test',return_value=(True,'')),patch.object(models,'edit',return_value=dict(status='skip',title='',summary='No')) as claude:self.tick()
+        self.assertEqual(claude.call_count,1,self.job()["note"])
+
+    def test_a_clashing_late_correction_keeps_the_reviewed_change(self):
+        self.run_with([self.replacement(0,1)],[(True,'')],['APPROVE']);first=self.job()
+        self.db.execute("update jobs set status='rejected',note='Handle negatives'");self.db.execute("update tasks set status='queued',next_at=0");self.db.execute('update carry set ready=2')
+        self.cli('intelligence','p','--source','app.py','--implement');seen=[]
+        def edit(db,job,repo,prompt):seen.append((repo/'app.py').read_text());return dict(status='skip',title='',summary='No')
+        with patch.object(intelligence,'generate',return_value=('ok',self.replacement(1,2),1)),patch.object(pipeline,'test',return_value=(True,'')),patch.object(models,'edit',edit), \
+             patch.object(pipeline,'fitting',side_effect=[{7},set()]):self.tick()
+        self.assertEqual(seen,['x = 1\n'])
 
     def test_routing(self):
         def level(title,body='',source='you',failures=0):return route.difficulty(dict(title=title,body=body,source=source),failures)
@@ -428,7 +450,7 @@ class Intelligence(t.Case):
              patch.object(pipeline,'test',return_value=(True,'')), \
              patch.object(models,'edit',return_value=dict(status='skip',title='none',summary='none')) as claude:
             self.tick()
-        claude.assert_called_once()
+        self.assertEqual(claude.call_count,1,self.job()["note"])
         self.assertIn('Claude DeepSeek Pro: malformed implementation',self.cli('show',self.job()['id']))
 
     def respond(self, host, path, headers, data):

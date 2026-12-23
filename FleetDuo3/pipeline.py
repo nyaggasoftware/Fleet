@@ -106,7 +106,9 @@ def carried(db, task, repo):
     except Failed:
         git(repo, 'reset', '-q', '--hard'); git(repo, 'clean', '-fdxq')
         return None
-    if row['ready'] == 2: return dict(status='revise')
+    if row['ready'] == 2:
+        git(repo, '-c', 'user.name=FleetDuo', '-c', 'user.email=fleetduo@localhost', 'commit', '-qm', 'Reviewed change')      # so that dropping a clashing correction keeps it
+        return dict(status='revise')
     old = db.execute("select title,summary from jobs where task=? and sha<>'' order by id desc", (task['id'],)).fetchone()
     return dict(status='changed', title=old['title'].replace('\u200b', ''), summary=old['summary'].replace('\u200b', ''))
 
@@ -115,9 +117,13 @@ def most_calls(db, name):
     limit = store.get(db, 'max_calls_day')
     return CALLS_AFTER_DEEPSEEK if intelligence.routing(db, name)['implement'] and not 0 < limit < CALLS_AFTER_DEEPSEEK else CALLS_PER_JOB
 
+def written(db, task):
+    """Who made each edit of this task so far, oldest first."""
+    return [r[0] for r in db.execute("select e.editor from edit_log e join jobs j on j.id=e.job where j.task=? and e.reason<>'planned' order by e.job,e.attempt", (task['id'],))]
+
 def resumes(db, task):
     """Who answers a late Codex review: whoever wrote the change if this is its first correction, else the next model up."""
-    wrote = [r[0] for r in db.execute("select e.editor from edit_log e join jobs j on j.id=e.job where j.task=? and e.reason<>'planned' order by e.job,e.attempt", (task['id'],))]
+    wrote = written(db, task)
     if not wrote or wrote[-1] not in route.LADDER: return 'Claude'
     return wrote[-1] if wrote.count(wrote[-1]) == 1 else route.above(wrote[-1])
 
@@ -177,7 +183,6 @@ def work(db, project, task, job, jid, repo_api, titles=()):
             if attempt == 1 and not late and writer != 'Claude' and most_calls(db, project['name']) > CALLS_PER_JOB: most = 3
             while writer != 'Claude' and not said:
                 studio.phase(db,jid,writer)
-                before = fitting(db, project, jid, repo)
                 advice = intelligence.prepare(db, project, task, repo, jid, direct=True, correction=bool(feedback), others=others,      # PR titles by other people stay with Claude
                    
                     model=store.get(db, 'deepseek_pro_model' if writer == 'DeepSeek Pro' else 'deepseek_flash_model'),
@@ -186,7 +191,7 @@ def work(db, project, task, job, jid, repo_api, titles=()):
                     failed=[printable(h['note'], 600) for h in history])
                 checkpoint(db)
                 said, why = intelligence.implement(db, project['name'], repo, advice)
-                if said and not before <= fitting(db, project, jid, repo):
+                if said and not fitting(db, project, jid, original) <= fitting(db, project, jid, repo):      # asked now, so work saved meanwhile counts
                     git(repo, 'reset', '-q', '--hard'); said, why, clash = None, "clashes with another agent's change", True
                 else: clash = False
                 if said: editor = writer
@@ -285,6 +290,7 @@ def late_review(db, project, task, job, base, say):
             git(d/'original', 'checkout', '-q', '--detach', base)
             verdict = models.review(db, jid, d/'original', d/'io', review_prompt(task, diff))
             said = label(verdict['reasons'], 1500)
+            if sum(e in route.LADDER for e in written(db, task)) >= 3: redo = 'held'      # the same limit as when Codex answers at once
             state = dict(APPROVE='awaiting', REVISE=redo, HOLD='held')[verdict['verdict']]
             if verdict['verdict'] == 'REVISE': db.execute('update carry set ready=2 where task=?', (task['id'],))      # the next job corrects this patch
             result = dict(status=state, review=said, note='Passed.' if state == 'awaiting' else said if verdict['verdict'] == 'REVISE' else said[:300])
