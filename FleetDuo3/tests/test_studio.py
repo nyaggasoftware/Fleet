@@ -173,7 +173,7 @@ class Product(t.Case):
             with self.assertRaises(models.Failed):models.edit(self.db,1,t.TMP,'x')
             script=box.call_args.args[0][2]
             for bad in ('sk-secret\r\n','two keys',''):
-                key.write_text(bad)
+                key.write_bytes(bad.encode())
                 with self.assertRaisesRegex(models.Failed,'one key'):models.edit(self.db,1,t.TMP,'x')
             key.write_text('sk-secret\n')
             got=t.subprocess.run(['/bin/sh','-c',script.replace('/cfg/gateway-key',str(key)),'sh','printenv','ANTHROPIC_AUTH_TOKEN'],capture_output=True,text=True)
