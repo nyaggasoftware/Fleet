@@ -136,20 +136,37 @@ def work(db, project, task, job, jid, repo_api, titles=()):
     others = [printable(r[0], 200) for r in db.execute(f"""select coalesce(nullif(j.title,''),t.title) from jobs j join tasks t on t.id=j.task
         where j.key=? and j.id<>? and j.status in {store.LIVE + ('published',)}""", (project['key'], jid))]
     feedback = ''
+    editor = None
     for last in (False, True):
         checkpoint(db)
         studio.phase(db,jid,'revision' if last else 'update')
         reused = None if last else carried(db, task, repo)
         if reused and reused['status'] == 'revise': reused, feedback, history = None, history[0]['note'], history[1:]
-        advice = None
-        if not (last or reused or feedback):
+        advice = {}
+        said = reused
+        reason = ''
+        correcting = last and editor=='DeepSeek' and feedback.startswith('The tests failed:')
+        if not (last or reused or feedback) or correcting:
             studio.phase(db,jid,'brief')
-            advice = intelligence.prepare(db, project, task, repo, jid)
+            direct = correcting or not (history or others or titles or len(task['body']) > 2400 and task['source']!='studio')
+            advice = intelligence.prepare(db, project, task, repo, jid, correction=correcting, direct=direct)
             checkpoint(db)
+            if '_scope' in advice:
+                said, reason = intelligence.implement(db, project['name'], repo, advice)
+                if not said: advice.pop('draft',None)
+            elif not direct:
+                reason = 'coordination, prior attempts or long task'
+        if said:
+            editor = 'carried patch' if reused else 'DeepSeek'
+        else:
+            editor = 'Claude'
+            reason = reason or ('revision' if feedback else 'default or no eligible files')
+        db.execute('insert into edit_log values(?,?,?,?)',(jid,int(last)+1,editor,reason))
+        if not said:
             studio.phase(db,jid,'Claude')
-        said = reused or models.edit(db, jid, repo, edit_prompt(task, history, feedback, [*others, *(printable(t, 200) for t in titles)], advice))
+            said = models.edit(db, jid, repo, edit_prompt(task, history, feedback, [*others, *(printable(t, 200) for t in titles)], advice))
         title, summary = label(said['title'], 60) or 'Automated change', label(said['summary'], 900)
-        sha = snapshot(repo, base, branch, f'{title}\n\n{summary}\n\nGenerated-by: FleetDuo (Claude edit, Codex review)', author)
+        sha = snapshot(repo, base, branch, f'{title}\n\n{summary}\n\nGenerated-by: FleetDuo ({editor}, Codex review)', author)
         if said['status'] in ('skip', 'wait') or not sha:
             if sha: raise Hold(f"Editor said {said['status']} but changed files")
             if said['status'] == 'wait' and not feedback and task['source'] != 'studio':

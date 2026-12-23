@@ -1,6 +1,6 @@
 # FleetDuo 3 • Arch preview
 
-Each project you add finds its own improvements, and you can queue tasks too. Claude edits, code enforces the rules, your tests run on a clean checkout, Codex reviews. By default it runs nonstop and ships what Codex approves: local projects get a commit, GitHub projects get a PR that is merged once GitHub reports it clean. `set auto pr` stops at the PR. `set auto off` waits for you to accept each exact commit.
+Each project you add finds its own improvements, and you can queue tasks too. Claude or DeepSeek edits, code enforces the rules, your tests run on a clean checkout, Codex reviews. By default it runs nonstop and ships what Codex approves: local projects get a commit, GitHub projects get a PR that is merged once GitHub reports it clean. `set auto pr` stops at the PR. `set auto off` waits for you to accept each exact commit.
 
 Your code, the task text and failing test output are sent to Anthropic. The code and the patch are sent to OpenAI. `add` needs `--ai-ok` to confirm you may do that.
 
@@ -25,7 +25,12 @@ Each configuration replaces the previous one. Topics set before research moved t
 
 * For research, DeepSeek receives only your public question and a fixed instruction, on discovery jobs, and searches the web itself. Fleet accepts only responses with HTTPS citation metadata and reuses them for seven days. Check sources before treating suggestions as evidence. No repository data is added to the search query.
 * DeepSeek receives the task brief, selected recent notes and outcomes, research if available, and excerpts from up to three explicitly listed tracked source files. List up to eight files in priority order. Only regular files up to 100 KB qualify. Excerpts are limited to 65 lines and 3,500 characters each. Credential detection is best effort. Never select sensitive files or put secrets into tasks.
-* DeepSeek drafts replacement code and a test. Claude checks the draft against the checkout and can revise or reject it. Only Claude edits. The existing tests, Codex review and publication settings still apply. Revisions and reused patches skip extra calls. Identical drafts expire after a day.
+* With `--source` alone, Claude still evaluates DeepSeek drafts. Add `--implement` to let DeepSeek write small changes directly in the isolated copy. Each edit must uniquely match the selected excerpt in an existing tracked file. Select test files too. Concurrent tasks, previous rejections, complex requests, invalid edits and model outages can send work to Claude. The existing policy, tests, Codex review and publication settings still apply. A failed test gets one correction opportunity. DeepSeek sees the updated excerpts and a failure signal, never raw test logs. Codex revision requests go to Claude. A Codex HOLD stops publication.
+* Use `--check-research` with `--topic` to ask Gemini to critique public findings without sending code. It receives the public topic and cited findings only. The separate `--check` option shares drafts and excerpts with Google. An unavailable Gemini check does not block Codex review.
+* Show the actual editor and escalation reason with `python3 fleet.py show JOB`. Example configuration (replace the paths and repeat any options you want to keep):
+
+      python3 fleet.py intelligence clips --source src/preview.py --source tests/test_preview.py --implement --topic "How do editors preview short videos?" --check-research --requests 12
+
 * After each group of eight completed outcomes, DeepSeek summarizes up to 40 past outcomes with job IDs. Summaries expire after 30 days. The original job records remain in SQLite. Other projects receive none of this context.
 * The extra providers share a per-project rolling 24-hour request cap (default 12). This counts attempts, including failed calls, independently of max_calls_day. It is not a dollar cap. A 401, 403 or 429 pauses that provider across the fleet for an hour. Missing keys, exhausted quotas, missing citations and API errors leave the ordinary Claude and Codex pipeline available. Neither CLI needs the extra keys.
 * With `--check`, Gemini receives the task brief, the same excerpts and DeepSeek's draft. It never sees your other files. Google may use content sent with a free-tier key to improve its products, so leave this off for code you must keep private.
