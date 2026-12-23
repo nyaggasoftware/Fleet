@@ -2,7 +2,7 @@
 """FleetDuo 3: turns product briefs and tasks into tested, reviewed proposals. Codex decides what ships, unless you set auto to pr or off."""
 import argparse, json, os, re, shutil, signal, sys, time, urllib.request
 from pathlib import Path
-import intelligence, models, pipeline, store, studio, sqlite3
+import intelligence, models, pipeline, route, store, studio, sqlite3
 from box import run, sandbox, tool, wipe, Failed
 from github import Repo, signed_in
 from gitops import git, text, printable
@@ -88,6 +88,8 @@ def status(db, a):
     pid, last = store.holder('run.lock'), store.get(db, 'tick_finished')
     health = f'running now (pid {pid})' if pid else 'STALE: no completed pass in 2 hours' if not last or time.time()-last > 7200 else 'ok'
     print(f"Runner: {health}. Last pass finished {ago(last)}.{'  PAUSED' if store.get(db, 'paused') else ''}{'  LOW EFFORT' if store.get(db, 'low_effort') == 'on' else ''}")
+    have, n = route.shares(db)
+    print(f"Who wrote the last {n} jobs: " + ', '.join(f'{e} {have[e]:.0f}% (target {w}%)' for e, w in route.targets(db).items()))
     print(f"CLI invocations in 24h: {pipeline.used(db)}/{store.get(db, 'max_calls_day') or 'no limit'}   Free disk: {shutil.disk_usage(store.ROOT).free/2**30:.1f} GiB\n")
     for p in db.execute('select * from projects order by name'):
         n = db.execute("select count(*) n from tasks where project=? and status='queued'", (p['name'],)).fetchone()['n']
@@ -352,6 +354,9 @@ def doctor(db, a):
 def setting(db, a):
     if a.key not in store.DEFAULTS: fail('settings: ' + ', '.join(store.DEFAULTS))
     if a.key == 'auto' and a.value not in ('merge', 'pr', 'off'): fail('auto is merge, pr or off')
+    if a.key in ('share_flash', 'share_pro'):
+        both = dict(share_flash=store.get(db, 'share_flash'), share_pro=store.get(db, 'share_pro')); both[a.key] = int(a.value)
+        if min(both.values()) < 0 or sum(both.values()) > 100: fail('share_flash and share_pro are percentages that add up to 100 at most')
     if a.key == 'low_effort' and a.value not in ('on', 'off'): fail('low_effort is on or off')
     if a.key == 'claude_base_url' and a.value: models.gateway(a.value)
     if a.key == 'login':      # only for projects added from now on
