@@ -26,6 +26,10 @@ class Product(t.Case):
         self.assertEqual(press('j'),[wait,wait,('held',2,False),('proposed',2,False)])
         self.assertEqual(press('R'),[ready,ready,('held',2,False),('proposed',2,False)])
         self.assertEqual(press('r'),[ready,ready,ready,('proposed',2,False)])
+        self.db.execute("insert into baselines select key,'b','c',0,'' from projects")
+        failed=lambda:self.db.execute('select count(*) from baselines').fetchone()[0]
+        self.assertEqual((store.requeue(self.db,904),failed()),(0,1))      # not retryable, so its project's failed baseline stays
+        self.assertEqual((store.requeue(self.db,901),failed()),(1,0))
     def test_lenses_and_history(self):
         self.cli('note','p','feedback','Playback freezes on first load.')
         with patch.object(pipeline,'sandbox',return_value=(0,b'',b'')),patch.object(models,'edit',return_value=dict(status='skip',title='none',summary='Measure wait time')) as edit:
