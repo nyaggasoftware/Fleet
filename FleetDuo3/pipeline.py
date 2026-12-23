@@ -173,7 +173,7 @@ def work(db, project, task, job, jid, repo_api, titles=()):
                 studio.phase(db,jid,writer)
                 before = fitting(db, project, jid, repo)
                 advice = intelligence.prepare(db, project, task, repo, jid, direct=True, correction=attempt > 1, others=peers,
-                    model=store.get(db, 'deepseek_pro_model') if writer == 'DeepSeek Pro' else None,
+                    model=store.get(db, 'deepseek_pro_model' if writer == 'DeepSeek Pro' else 'deepseek_flash_model'),
                     # Raw test output can quote files the owner did not share, so only the fact of a failure leaves.
                     feedback='The tests failed.' if feedback.startswith('The tests failed:') else feedback,
                     failed=[printable(h['note'], 600) for h in history])
@@ -418,9 +418,10 @@ def _start(db, say, workers):
             pending.pop(name)
             say(f"{name}: {printable(str(e), 300)}")
     reserved = 0      # by workers of this pass, whose calls are not in the table yet
-    def full(name=None):
+    def broke(name=None): return limit and used(db) + reserved + most_calls(db, name) > limit
+    def full():
         if started >= slots or store.get(db, 'paused'): return True
-        if limit and used(db) + reserved + most_calls(db, name) > limit:
+        if broke():
             say('Daily CLI invocation limit reached')
             return True
     def launch(fn, *job):
@@ -446,8 +447,9 @@ def _start(db, say, workers):
     for turn, source in itertools.product(range(agents), ('you', 'issue', 'studio')):      # every project gets one agent before any gets a second
         if source == 'you': pending = dict(everyone)
         for name, p in list(pending.items()):
-            if full(name): return started
+            if full(): return started
             try:
+                if broke(name): everyone.pop(name); say(f'{name}: not enough of the daily CLI limit left for one job'); continue
                 if busy[name] >= agents: continue
                 if source == 'studio': studio.seed(db, p)
                 task = db.execute(f"""select * from tasks where project=? and source=? and status='queued' and next_at<=?

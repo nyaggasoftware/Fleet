@@ -292,6 +292,18 @@ class Intelligence(t.Case):
         self.assertEqual([pipeline.most_calls(self.db,n) for n in ('p','unrelated')],[4,4])
         self.cli('set','max_calls_day',0);self.assertEqual([pipeline.most_calls(self.db,n) for n in ('p','unrelated')],[5,4])
 
+    def test_a_project_that_needs_more_calls_does_not_block_the_others(self):
+        self.cli('intelligence','p','--source','app.py','--implement');self.cli('loop','p','--off')
+        self.project(self.repo(),name='q');self.cli('set','max_calls_day',5);self.cli('set','jobs_per_tick',5)
+        self.db.execute("insert into calls(job,provider,model,started) values(0,'claude','m',?)",(t.time.time(),))
+        with patch.object(pipeline.multiprocessing,'get_context') as ctx:pipeline._start(self.db,lambda *_:None,[])
+        self.assertEqual([c.kwargs['args'][2]['name'] for c in ctx.return_value.Process.call_args_list],['q'])
+
+    def test_flash_and_pro_stay_different_models(self):
+        with patch.dict(t.os.environ,DEEPSEEK_MODEL='deepseek-v4-pro'):
+            asked,_,_=self.run_with([self.replacement(0,1),self.replacement(1,2),self.replacement(2,3)],[(False,'x')]*2+[(True,'')],['APPROVE'])
+        self.assertEqual([m for m,_ in asked],['deepseek-flash']*2+['deepseek-v4-pro'])
+
     def test_claude_never_gets_more_than_two_attempts_in_a_job(self):
         asked,edits,_=self.run_with(['bad','bad'],[(False,'x')]*5,[],['x = 1\n','x = 2\n','x = 3\n'])
         self.assertEqual((len(asked),len(edits),self.job()['status']),(2,2,'held'))
@@ -343,6 +355,10 @@ class Intelligence(t.Case):
         self.assertIsNone(run(('a = 1\nb','c'),('b = 2','d')))
         (self.repo_path/'app.py').write_text('a = 1\nb = 2\nunseen\na = 1\n')      # the second a = 1 was not shown
         self.assertIsNone(run(('a = 1\nb = 2','c = 3'),('a = 1','stolen')));self.assertIn('unseen\na = 1',(self.repo_path/'app.py').read_text())
+        (self.repo_path/'app.py').write_text('a = 1\nb = 2\n')
+        (self.repo_path/'app.py').write_text('a\na\na\n')      # line 1 was not shown, and the match overlaps itself
+        one=json.dumps(dict(title='T',summary='S',edits=[dict(path='app.py',old='a\na\n',new='b\n')]))
+        self.assertIsNone(intelligence.implement(self.db,'p',self.repo_path,dict(draft=one,_scope=(self.config['generation'],{'app.py':[2,'a\na\n']})))[0])
         (self.repo_path/'app.py').write_text('a = 1\nb = 2\n')
         self.assertTrue(run(('a = 1','a = 3'),('b = 2','b = 4')));self.assertEqual((self.repo_path/'app.py').read_text(),'a = 3\nb = 4\n')
 

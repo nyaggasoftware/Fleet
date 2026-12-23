@@ -311,9 +311,10 @@ def implement(db, name, repo, advice):
             if file.resolve()!=file or not file.is_file() or file.stat().st_nlink != 1:
                 return None, 'unsafe file'
             content = file.read_bytes().decode()
-            if content.count(old)!=1:
+            start_line, shown = files[path]
+            at = sum(map(len,content.splitlines(keepends=True)[:start_line-1])) + shown.index(old)
+            if content.find(old)!=at or content.find(old,at+1)!=-1:      # also catches matches that overlap
                 return None, 'ambiguous replacement'
-            at = content.index(old)
             if any(at < end and start < at+len(old) for start,end,_ in changes.get(path,[])):
                 return None, 'overlapping replacements'
             changes.setdefault(path,[]).append((at,at+len(old),new))
