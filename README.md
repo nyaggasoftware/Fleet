@@ -13,7 +13,7 @@
 
 <p align="center"><b>We're building a community from the ground up, and you'd be one of the first in.</b><br>At 50 members we draw 3 winners. It's free: join and send one message. <a href="#join-the-community">Prizes and rules</a></p>
 
-Fleet works through your code projects on its own. Claude writes a small change, your tests run in a sandbox with no network, and Codex decides whether it ships. You add projects, then read what changed.
+Fleet works through your code projects on its own. Claude or DeepSeek writes a small change, your tests run in a sandbox with no network, and Codex decides whether it ships. You add projects, then read what changed.
 
 <p align="center"><img src="assets/dashboard.svg" alt="The Fleet dashboard with made-up projects, showing each job and its stage" width="85%"></p>
 
@@ -31,7 +31,7 @@ No sign-in and no AI calls. This shows the dashboard with made-up projects:
 - Lets you choose a GitHub account for each agent.
 - Helps on projects other people maintain, through a branch, a fork or a saved patch, and never merges there.
 - Saves a tested change if Codex runs out, and retries the review every hour for up to eight days.
-- Can use DeepSeek for web research, code drafts and memory, with Gemini checking the drafts, per project. [Both are off by default.](FleetDuo3/README.md#optional-research-code-drafts-and-project-memory)
+- Can use DeepSeek for web research, scoped implementation with `--implement`, code drafts and memory, with Gemini checking the drafts, per project. [Both are off by default.](FleetDuo3/README.md#optional-research-code-drafts-and-project-memory)
 
 ## Before you use it
 

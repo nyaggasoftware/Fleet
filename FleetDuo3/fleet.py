@@ -99,6 +99,8 @@ def status(db, a):
 def show(db, a):
     j = job(db, a.job)
     for k in ('project', 'login', 'status', 'note', 'base', 'sha', 'branch', 'pr', 'title', 'summary', 'review'): print(f'{k:8} {j[k]}')
+    for attempt, editor, reason in db.execute('select attempt,editor,reason from edit_log where job=? order by attempt',(a.job,)):
+        print('Editor',attempt,editor,reason)
     print('\nTests\n' + j['tests'])
     f = store.JOBS/str(a.job)/'change.patch'
     if f.exists(): print('\nPatch\n' + printable(f.read_bytes()))
@@ -163,7 +165,7 @@ def approve(db, a):
         t = db.execute('select * from tasks where id=?', (j['task'],)).fetchone()
         refs = f"\n\nRefs #{t['ref']}" if t and t['source'] == 'issue' else ''
         auto = getattr(a, 'auto', False)
-        url = api.open_pr(j['branch'], j['title'], f"{j['summary']}{refs}\n\n**Automated by FleetDuo.** Claude wrote this and Codex reviewed it. "
+        url = api.open_pr(j['branch'], j['title'], f"{j['summary']}{refs}\n\n**Automated by FleetDuo.** Codex reviewed this change. "
             f"The project's test command passed on a clean checkout of {j['sha'][:12]}, based on {j['base'][:12]}. {'Published automatically after that review.' if auto else 'A person approved publication.'}\n\n**Codex review:** {j['review']}", draft=not auto)
         terminal(db,j,'published','done',pr=url,note='PR opened')
         wipe(store.JOBS/str(j['id']))
@@ -386,6 +388,8 @@ def main(argv=None):
     cmd('intelligence', intelligence.settings, 'show or replace optional provider settings for one project',
         A('name'), A('--topic', help='public question for DeepSeek web research'),
         A('--source', action='append', default=[], help='tracked file for DeepSeek drafting (repeatable)'),
+        A('--implement', action='store_true', help='let DeepSeek implement routine changes in selected files'),
+        A('--check-research', action='store_true', help='send only public findings and topic to Gemini for critique'),
         A('--check', action='store_true', help='let Gemini check each DeepSeek draft (sends it to Google)'),
         A('--requests', type=int, default=12, help='total extra API requests per 24 hours'),
         A('--off', action='store_true'))

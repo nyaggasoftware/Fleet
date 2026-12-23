@@ -212,6 +212,62 @@ class Intelligence(t.Case):
         self.cli('intelligence','p','--topic','public question','--source','app.py','--check')
         self.config = self.db.execute('select * from intelligence').fetchone()
 
+    def direct_job(self, replies, verdict='APPROVE', fail=False):
+        self.cli('intelligence','p','--source','app.py','--implement')
+        tests = [(True,''), (not fail, 'failure'), (True,'')]
+        with patch.object(intelligence,'generate',side_effect=[('ok',r,100) for r in replies]), \
+             patch.object(pipeline,'test',side_effect=tests), patch.object(models,'edit') as claude, \
+             patch.object(models,'review',return_value=dict(verdict=verdict,reasons='Reviewed')) as review:
+            self.tick()
+        claude.assert_not_called()
+        self.assertEqual(review.call_count,1)
+        return review.call_args.args[-1]
+
+    def replacement(self, before, after):
+        return json.dumps(dict(title='Fix',summary='Test change',edits=[
+            dict(path='app.py',old='x = '+str(before),new='x = '+str(after))]))
+
+    def test_deepseek_only_then_codex(self):
+        prompt = self.direct_job([self.replacement(0,42)])
+        self.assertEqual(self.job()['status'],'awaiting')
+        self.assertIn('+x = 42', prompt)
+        self.assertIn('Editor 1 DeepSeek', self.cli('show',self.job()['id']))
+
+    def test_deepseek_correction(self):
+        prompt = self.direct_job([self.replacement(0,1),self.replacement(1,2)],fail=True)
+        self.assertIn('+x = 2',prompt)
+        self.assertEqual(self.job()['status'],'awaiting')
+
+    def test_deepseek_cannot_override_hold(self):
+        self.direct_job([self.replacement(0,42)],verdict='HOLD')
+        self.assertEqual(self.job()['status'],'held')
+
+    def test_no_partial_or_escaped_edits(self):
+        data=json.loads(self.replacement(0,1))
+        data['edits'].append(dict(path='../outside.py',old='a',new='b'))
+        advice=dict(draft=json.dumps(data),_scope=(self.config['generation'],{'app.py':[1,'x = 0'],'other.py':[1,'a']}))
+        self.assertIsNone(intelligence.implement(self.db,'p',self.repo_path,advice)[0])
+        self.assertEqual((self.repo_path/'app.py').read_text(),'x = 0\n')
+
+    def test_public_check_only(self):
+        self.cli('intelligence','p','--topic','safe topic','--check-research','--source','app.py')
+        with patch.object(intelligence,'post',self.respond):
+            intelligence.prepare(self.db,dict(name='p'),dict(source='studio',title='private title',body='b'),self.repo_path,1)
+        google = [str(d) for h,d in self.calls if h.startswith('generativelanguage')]
+        self.assertEqual(len(google),1)
+        self.assertIn('example.org/study',google[0])
+        self.assertNotIn('private title',google[0])
+        self.assertNotIn('app.py',google[0])
+
+    def test_invalid_edits_escalate(self):
+        self.cli('intelligence','p','--source','app.py','--implement')
+        with patch.object(intelligence,'generate',return_value=('ok','malformed',10)), \
+             patch.object(pipeline,'test',return_value=(True,'')), \
+             patch.object(models,'edit',return_value=dict(status='skip',title='none',summary='none')) as claude:
+            self.tick()
+        claude.assert_called_once()
+        self.assertIn('Claude malformed implementation',self.cli('show',self.job()['id']))
+
     def respond(self, host, path, headers, data):
         self.calls.append((host,data))
         if host.startswith('generativelanguage'):
