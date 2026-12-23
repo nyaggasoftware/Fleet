@@ -322,9 +322,39 @@ class Intelligence(t.Case):
         self.cli('set','agents_per_project',2)
         self.run_with([self.replacement(0,1)],[(True,'')],['APPROVE'])
         self.assertEqual(self.job()['status'],'awaiting');self.cli('task','p','Fix y');self.db.execute('delete from edit_log')
-        asked,edits,log=self.run_with([self.replacement(0,5)]*2,[(True,'')],['APPROVE'],['x = 0\ny = 1\n'])
-        self.assertEqual((len(asked),len(edits),log),(2,1,[(1,'Claude')]))
+        asked,edits,log=self.run_with([self.replacement(0,5),self.replacement(0,7)],[(True,'')],['APPROVE'],['x = 0\ny = 1\n'])
+        self.assertEqual((len(asked),len(edits),log),(1,1,[(1,'Claude')]))      # DeepSeek Pro never gets to try
         self.assertIn("clashes with another agent's change",self.cli('show',self.job()['id']))
+
+    def test_a_correction_that_undoes_the_edit_moves_up(self):
+        asked,edits,log=self.run_with([self.replacement(0,1),self.replacement(1,0),self.replacement(0,2)],[(False,'x'),(True,'')],['APPROVE'])
+        self.assertEqual((edits,log[-1],self.job()['status']),([],(3,'DeepSeek Pro'),'awaiting'))
+
+    def test_a_late_revision_goes_back_to_its_editor_once(self):
+        def late():
+            self.db.execute('update jobs set updated=updated-7200')
+            with patch.object(models,'review',return_value=dict(verdict='REVISE',reasons='Handle negatives. '+'y'*400+' End.')):self.tick()
+            self.assertEqual((self.job()['status'],self.task()['status']),('rejected','queued'))
+        away=lambda *a:(_ for _ in ()).throw(models.Unavailable('limit'))
+        def run(replies):
+            self.cli('intelligence','p','--source','app.py','--implement');asked=[]
+            def generate(kind,model,key,prompt):asked.append((model,prompt));return 'ok',replies.pop(0),100
+            with patch.object(intelligence,'generate',generate),patch.object(pipeline,'test',return_value=(True,'')),patch.object(models,'review',side_effect=away),patch.object(models,'edit') as claude:self.tick()
+            claude.assert_not_called();self.assertEqual(self.job()['status'],'unreviewed');return asked
+        self.assertEqual([m for m,_ in run([self.replacement(0,1)])],['deepseek-flash']);late()
+        asked=run([self.replacement(1,2)]);self.assertEqual([m for m,_ in asked],['deepseek-flash'])
+        self.assertIn('End.',asked[0][1]);self.assertIn('turned down',asked[0][1]);late()
+        self.assertEqual([m for m,_ in run([self.replacement(2,3)])],['deepseek-v4-pro'])      # one correction was enough
+        self.db.execute('update jobs set note=? where id=?',(pipeline.REDO['rejected']+'x',self.job()['id']))
+        self.assertEqual(pipeline.resumes(self.db,self.task(),self.job()),'Claude')
+
+    def test_other_peoples_pr_titles_never_reach_deepseek(self):
+        self.cli('intelligence','p','--source','app.py','--implement');asked=[]
+        def generate(kind,model,key,prompt):asked.append(prompt);return 'ok','{"escalate":true}',100
+        p=self.db.execute('select * from projects').fetchone();studio.seed(self.db,p);base=pipeline.text(self.repo_path,'rev-parse','HEAD')
+        with patch.object(intelligence,'generate',generate),patch.object(pipeline,'test',return_value=(True,'')),patch.object(models,'edit',return_value=dict(status='skip',title='',summary='No')) as claude:
+            pipeline.run_task(self.db,p,self.task(),base,None,['Secret merger plan'],'',lambda s:None)
+        self.assertTrue(asked);self.assertNotIn('Secret merger',str(asked));self.assertIn('Secret merger',claude.call_args.args[-1])
 
     def test_routing(self):
         def level(title,body='',source='you',failures=0):return route.difficulty(dict(title=title,body=body,source=source),failures)
