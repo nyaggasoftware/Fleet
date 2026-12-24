@@ -491,6 +491,18 @@ class Intelligence(t.Case):
         self.assertTrue(run(('src/a.py','a = 1','a = 2'),('src/new.py','','n = 1\n'))[0])
         self.assertEqual(((self.repo_path/'src/a.py').read_text(),(self.repo_path/'src/new.py').read_text()),('a = 2\n','n = 1\n'))
 
+    def test_a_slow_answer_survives_another_request(self):
+        cfg=dict(self.db.execute('select * from intelligence').fetchone() or {}) or dict(project='p',generation=self.config['generation'],quota=99)
+        calls=[]
+        def generate(kind,model,key,prompt):
+            calls.append(prompt)
+            if prompt=='slow':
+                with patch.object(intelligence.time,'time',return_value=t.time.time()+1200):self.assertEqual(intelligence.ask(self.db,cfg,2,'implement','quick',60),'quick')
+            return 'ok',prompt,5
+        with patch.dict(t.os.environ,dict(DEEPSEEK_API_KEY='dummy')),patch.object(intelligence,'generate',side_effect=generate):
+            self.assertEqual(intelligence.ask(self.db,cfg,1,'implement','slow',86400),'slow')
+        self.assertEqual(calls,['slow','quick'])
+
     def test_deepseek_cannot_override_hold(self):
         self.direct_job([self.replacement(0,42)],verdict='HOLD')
         self.assertEqual(self.job()['status'],'held')

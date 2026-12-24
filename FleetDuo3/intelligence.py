@@ -183,6 +183,8 @@ def generate(kind, model, key, prompt):
     if choice['finish_reason'] != 'stop': return 'incomplete','',None
     return 'ok',choice['message']['content'].strip(),data.get('usage',{}).get('total_tokens')
 
+RESERVED = 3600      # seconds a request holds its place. Long answers from a thinking model take over ten minutes.
+
 def ask(db, cfg, jid, kind, prompt, ttl, model=None):
     name = cfg['project']
     provider = 'GEMINI' if kind in ('check','evidence') else 'DEEPSEEK'
@@ -203,7 +205,7 @@ def ask(db, cfg, jid, kind, prompt, ttl, model=None):
             return ''
         if db.execute("select 1 from api_requests where provider=? and started>? and result in ('401','403','429') limit 1",
                       (provider, now-3600)).fetchone(): return ''
-        db.execute("insert into advice values(?,?,?,?,'')",(name,kind,fp,now+300))
+        db.execute("insert into advice values(?,?,?,?,'')",(name,kind,fp,now+RESERVED))
         rid = db.execute("insert into api_requests(project,job,started,provider,model,kind,result) values(?,?,?,?,?,?,'started')",
                          (name,jid,now,provider,model,kind)).lastrowid
         db.commit()
@@ -219,7 +221,7 @@ def ask(db, cfg, jid, kind, prompt, ttl, model=None):
     db.execute('update api_requests set result=?,tokens=? where id=?',(status,tokens,rid))
     if not answer: return ''
     saved = db.execute('update advice set expires=?,content=? where project=? and kind=? and fingerprint=? and expires=?',
-                       (now+ttl,answer,name,kind,fp,now+300))
+                       (now+ttl,answer,name,kind,fp,now+RESERVED))
     return answer if saved.rowcount else ''
 
 def prepare(db, project, task, repo, jid, *, correction=False, direct=False, model=None, feedback='', failed=(), others=()):
