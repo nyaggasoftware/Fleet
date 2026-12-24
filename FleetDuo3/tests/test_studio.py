@@ -301,6 +301,12 @@ class Intelligence(t.Case):
             status,made=self.without_codex(replies,*(claude or [dict(verdict='REVISE')]))
             self.assertEqual(made,calls);self.assertIn(status,('held','unreviewed'));self.assertLessEqual(len(made),pipeline.most_calls(self.db,'p'))
 
+    def test_pausing_during_the_review_keeps_the_tested_change(self):
+        def refuse(*_):t.store.put(self.db,'paused',True);raise models.Unavailable('Codex failed: Usage limit.')
+        with patch.object(models,'review',side_effect=refuse),patch.object(models,'backup_review') as backup:
+            self.assertEqual(self.without_codex([self.replacement(0,1)])[0],'unreviewed')
+        backup.assert_not_called()
+
     def test_a_broken_gateway_key_does_not_lose_the_tested_change(self):
         with patch.object(models,'backup_review',side_effect=PermissionError('key')):
             self.assertEqual(self.without_codex([self.replacement(0,1)])[0],'unreviewed')

@@ -85,8 +85,7 @@ def reviewed(db, task, jid, original, io, prompt):
     try: return models.review(db, jid, original, io, prompt)
     except models.Unavailable as e:
         by = [x for x in written(db, task) if x != 'carried patch']
-        if store.get(db, 'backup_review') != 'on' or not by or not all(x.startswith('DeepSeek') for x in by): raise
-        checkpoint(db)
+        if store.get(db, 'paused') or store.get(db, 'backup_review') != 'on' or not by or not all(x.startswith('DeepSeek') for x in by): raise
         try: return models.backup_review(db, jid, original, prompt)
         except (Failed, OSError) as also: raise models.Unavailable(f'Claude could not stand in: {str(also)[-100:]} {e}')
 
