@@ -50,8 +50,8 @@ def settings(db, args):
             raise ValueError('Expected 1 to 10000 API requests per rolling day')
         if args.topic and (len(args.topic) > 300 or sensitive(args.topic)):
             raise ValueError('Use a short public topic without credentials')
-        if len(args.source) > 8 or any(not allowed(p + 'x.py' if p.endswith('/') else p) for p in args.source):
-            raise ValueError('Choose at most eight relative source file paths without hidden components')
+        if len(args.source) > 60 or any(not allowed(p + 'x.py' if p.endswith('/') else p) for p in args.source):
+            raise ValueError('Choose at most 60 relative source file paths without hidden components')
         db.execute('begin immediate')
         try:
             db.execute('delete from advice where project=?', (name,))
@@ -95,14 +95,14 @@ def checked(db, name):
 
 def sensitive(text):
     return (SECRET.search(text) or HIDDEN.search(text) or '\x00' in text
-            or re.search(r'AIza[\w-]{30,}|(?i:password|api[_-]?key|token)\s*[:=]\s*["\x27]?[^\s]{10,}', text)
+            or re.search(r'AIza[\w-]{30,}|(?i:password|api[_-]?key|token)\s*[:=]\s*(?![A-Za-z_][\w.]*\((?!\s*["\x27]))["\x27]?[^\s]{10,}', text)
             or any(os.getenv(k) and os.environ[k] in text for k in ('GEMINI_API_KEY','DEEPSEEK_API_KEY')))
 
 def allowed(path):
     p = Path(path)
     return (not p.is_absolute() and str(p) == path and not sensitive(path)
             and all(not x.startswith('.') for x in p.parts)
-            and p.suffix.lower() in {'.py','.ts','.tsx','.js','.jsx','.rs','.go','.java','.c','.cpp','.h','.css','.html','.kt','.rb','.swift'})
+            and p.suffix.lower() in {'.py','.ts','.tsx','.js','.mjs','.jsx','.rs','.go','.java','.c','.cpp','.h','.css','.html','.kt','.rb','.swift'})
 
 def excerpts(repo, paths, task):
     """The most relevant tracked files among those the owner listed. A listed folder ends in / and stands for its files. Never symlinks."""
