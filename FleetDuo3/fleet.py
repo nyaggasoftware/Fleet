@@ -247,6 +247,18 @@ def advance(db):
     autopilot(db)
     return started
 
+def idle(db, seconds):
+    """Waits that long, or until a job ends or more work is ready."""
+    look = lambda: db.execute("""select (select count(*) from jobs where status in ('running','unreviewed','awaiting','publishing')),
+        (select count(*) from tasks where status='queued' and next_at<=?)""", (time.time(),)).fetchone()
+    jobs, ready = look()
+    until = time.monotonic() + seconds
+    while time.monotonic() < until:
+        time.sleep(min(5, max(0, until - time.monotonic())))
+        now = look()
+        if now[0] < jobs or now[1] > ready: return
+        jobs, ready = now
+
 def loop_forever(db, a):
     with store.Lock('loop.lock'):
         while True:
@@ -254,7 +266,7 @@ def loop_forever(db, a):
             try: started = advance(db)
             except (RuntimeError, OSError, sqlite3.Error) as e: print(printable(str(e), 300))
             sys.stdout.flush()
-            time.sleep(5 if started else 300)       # idle passes still poll GitHub, which has an hourly limit
+            idle(db, 5 if started else 300)       # idle passes still poll GitHub, which has an hourly limit
 
 def usage(db, a):
     print(f"{'job':>4} {'result':16} {'provider':8}   CLI  input  cached  output   USD est.")

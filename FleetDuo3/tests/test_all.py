@@ -246,15 +246,27 @@ class Nonstop(Case):
     def test_approved_change_is_committed_locally_and_the_next_task_follows(self):
         r = self.repo(); self.project(r); self.cli('task', 'p', 'Second'); self.script([dict(files={'app.py': 'x = 1\n'}), dict(files={'app.py': 'x = 2\n'})])
         class Done(Exception): pass
-        real, waits = time.sleep, []
-        def sleep(s):
-            if s < 5: return real(s)
+        waits = []
+        def idle(db, s):
             waits.append(s)
             if len(waits) == 3: raise Done
-        with patch.object(fleet.time, 'sleep', sleep), self.assertRaises(Done), contextlib.redirect_stdout(io.StringIO()):
+        with patch.object(fleet, 'idle', idle), self.assertRaises(Done), contextlib.redirect_stdout(io.StringIO()):
             fleet.loop_forever(self.db, None)
         self.assertEqual(self.statuses(), ['merged']*2); self.assertEqual(waits, [5, 5, 300]); self.assertEqual((r/'app.py').read_text(), 'x = 2\n')
         self.assertEqual(gitops.text(r, 'status', '--porcelain'), ''); self.assertEqual(gitops.text(r, 'rev-list', '--count', 'HEAD'), '3')
+    def test_idle_ends_early_when_work_arrives_or_a_job_ends(self):
+        r = self.repo(); self.project(r); self.script([dict(files={'app.py': 'x = 1\n'})]); self.tick()
+        def naps(change):
+            slept = []
+            def sleep(s):
+                slept.append(s)
+                if len(slept) == 2: change()
+                if len(slept) > 20: raise AssertionError('kept sleeping')
+            with patch.object(fleet.time, 'sleep', sleep): fleet.idle(self.db, 300)
+            return len(slept)
+        self.assertEqual(naps(lambda: self.cli('task', 'p', 'Second')), 2)
+        self.assertEqual(naps(lambda: self.db.execute("update jobs set status='merged'")), 2)
+        with patch.object(fleet.time, 'sleep'): fleet.idle(self.db, .05)
     def test_local_edits_are_never_overwritten(self):
         r = self.repo(); self.project(r); self.script([dict(files={'app.py': 'x = 1\n'})]); self.tick(); (r/'app.py').write_text('mine\n')
         fleet.autopilot(self.db, lambda s: None); self.assertEqual(((r/'app.py').read_text(), self.job()['status']), ('mine\n', 'awaiting'))
