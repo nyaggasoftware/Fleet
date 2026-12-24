@@ -308,8 +308,14 @@ class Intelligence(t.Case):
         backup.assert_not_called()
 
     def test_a_broken_gateway_key_does_not_lose_the_tested_change(self):
-        with patch.object(models,'backup_review',side_effect=PermissionError('key')):
-            self.assertEqual(self.without_codex([self.replacement(0,1)])[0],'unreviewed')
+        for broken in (PermissionError('key'),AttributeError('usage')):
+            self.setUp()
+            with patch.object(models,'backup_review',side_effect=broken):self.assertEqual(self.without_codex([self.replacement(0,1)])[0],'unreviewed')
+
+    def test_turning_the_stand_in_on_does_not_change_a_running_job(self):
+        def refuse(*_):self.cli('set','backup_review','on');raise models.Unavailable('Codex failed: Usage limit.')
+        with patch.object(models,'review',side_effect=refuse),patch.object(models,'backup_review') as backup:self.without_codex([self.replacement(0,1)],on='off')
+        backup.assert_not_called()
 
     def test_a_stand_in_that_fails_or_writes_leaves_the_change_saved(self):
         for step in (dict(crash=True),dict(verdict='APPROVE',files={'app.py':'x = 5\n'})):

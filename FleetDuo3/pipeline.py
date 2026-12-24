@@ -80,14 +80,14 @@ Carriage returns are shown as \\x0d. Keep reasons under 120 words.
 {printable(diff)}
 {fence}"""
 
-def reviewed(db, task, jid, original, io, prompt):
+def reviewed(db, task, jid, original, io, prompt, backup):
     """Codex's verdict. If Codex cannot run, Claude may stand in, but never for a change it had a hand in."""
     try: return models.review(db, jid, original, io, prompt)
     except models.Unavailable as e:
         by = [x for x in written(db, task) if x != 'carried patch']
-        if store.get(db, 'paused') or store.get(db, 'backup_review') != 'on' or not by or not all(x.startswith('DeepSeek') for x in by): raise
+        if store.get(db, 'paused') or not backup or not by or not all(x.startswith('DeepSeek') for x in by): raise
         try: return models.backup_review(db, jid, original, prompt)
-        except (Failed, OSError) as also: raise models.Unavailable(f'Claude could not stand in: {str(also)[-100:]} {e}')
+        except Exception as also:      # whatever broke, the tested change must survive raise models.Unavailable(f'Claude could not stand in: {str(also)[-100:]} {e}')
 
 def label(s, cap):
     """AI text that will reach GitHub: one line, no live @mentions, no credentials."""
@@ -173,6 +173,7 @@ def work(db, project, task, job, jid, repo_api, titles=()):
     others = [printable(r[0], 200) for r in db.execute(f"""select coalesce(nullif(j.title,''),t.title) from jobs j join tasks t on t.id=j.task
         where j.key=? and j.id<>? and j.status in {store.LIVE + ('published',)}""", (project['key'], jid))]
     person = any(h['note'].startswith(REDO['rejected']) for h in history)      # someone asked on a PR: Claude answers, even if the patch no longer fits
+    backup = store.get(db, 'backup_review') == 'on'      # fixed for the whole job, like the calls set aside for it
     feedback, editor, attempt, most, late = '', None, 0, 2, False      # late: Codex answered after the job had ended
     while attempt < most:
         attempt += 1
@@ -242,7 +243,7 @@ def work(db, project, task, job, jid, repo_api, titles=()):
             continue
         checkpoint(db)
         studio.phase(db,jid,'recheck' if attempt > 1 else 'Codex')
-        try: verdict = reviewed(db, task, jid, original, d/'io', review_prompt(task, diff))
+        try: verdict = reviewed(db, task, jid, original, d/'io', review_prompt(task, diff), backup)
         except models.Unavailable as e:
             keep(db, task['id'], repo, d, base, sha, branch)
             return dict(done, status='unreviewed', note=printable(f'Tested and saved until Codex is back. {e}', 400))
@@ -300,7 +301,7 @@ def late_review(db, project, task, job, base, say):
             git('/', 'init', '-q', str(d/'original'))
             git(d/'original', 'fetch', '-q', '--no-tags', str(d/'pub.git'), base)      # the base alone, never the patch
             git(d/'original', 'checkout', '-q', '--detach', base)
-            verdict = reviewed(db, task, jid, d/'original', d/'io', review_prompt(task, diff))
+            verdict = reviewed(db, task, jid, d/'original', d/'io', review_prompt(task, diff), store.get(db, 'backup_review') == 'on')
             said = label(verdict['reasons'], 1500)
             if sum(e in route.LADDER for e in written(db, task)) >= 3: redo = 'held'      # the same limit as when Codex answers at once
             state = dict(APPROVE='awaiting', REVISE=redo, HOLD='held')[verdict['verdict']]
