@@ -538,6 +538,7 @@ class Intelligence(t.Case):
         self.assertFalse(intelligence.allowed('../a.py'))
         self.assertFalse(intelligence.allowed('.git/a.py'))
         self.assertFalse(intelligence.allowed('.env'))
+        self.assertTrue(intelligence.allowed('bot.mjs'))
         self.commit(self.repo_path,{'secret.py':b'password="a-long-private-string"','link.py':b'harmless'})
         (self.repo_path/'link.py').unlink()
         (self.repo_path/'link.py').symlink_to('app.py')
