@@ -1,4 +1,4 @@
-"""Which model writes a change. Difficulty decides who may, soft targets decide who does. Codex reviews every one of them."""
+"""Which model writes a change. Difficulty decides who may, soft targets decide who does. Codex reviews every one of them, or Claude for DeepSeek's when backup_review is on."""
 import re
 
 LADDER = ('DeepSeek Flash', 'DeepSeek Pro', 'Claude')      # a failure moves one step to the right

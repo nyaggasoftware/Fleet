@@ -10,7 +10,7 @@ DEFAULTS = dict(login='', claude_model='opus', claude_effort='medium', codex_mod
                 max_calls_day=0, max_usd_call=0.0,      # 0 means no limit
                 jobs_per_tick=30, low_effort='off', claude_base_url='',
                 # share_ is the percent of new jobs each DeepSeek model should write. Claude writes the rest.
-                share_flash=50, share_pro=10, deepseek_flash_model='deepseek-flash', deepseek_pro_model='deepseek-v4-pro', agents_per_project=3, auto='merge', min_free_gb=5.0, test_minutes=10)
+                share_flash=50, share_pro=10, deepseek_flash_model='deepseek-flash', deepseek_pro_model='deepseek-v4-pro', agents_per_project=3, auto='merge', backup_review='off', min_free_gb=5.0, test_minutes=10)
 SCHEMA = """
 create table if not exists projects(name text primary key, path text, github text, key text unique not null,
   test text not null, ro text not null default '[]', created real not null);

@@ -28,7 +28,7 @@ if step.get('crash'): sys.exit('quota exceeded')
 for name, body in step.get('files', {}).items():
     p = pathlib.Path('/work', name); p.parent.mkdir(parents=True, exist_ok=True); p.write_bytes(body.encode('latin-1'))
 if who == 'claude':
-    print(json.dumps(dict(structured_output=dict(status=step.get('status', 'changed'), title=step.get('title', 'Fix it'), summary='Because.'),
+    print(json.dumps(dict(structured_output=dict(verdict=step['verdict'], reasons='Claude looked.') if 'verdict' in step else dict(status=step.get('status', 'changed'), title=step.get('title', 'Fix it'), summary='Because.'),
         usage=dict(input_tokens=10, cache_read_input_tokens=5, output_tokens=3), total_cost_usd=0.01)))
 else:
     pathlib.Path('/io/answer.json').write_text(json.dumps(dict(verdict=step['verdict'], reasons=step.get('reasons', 'Fine.'))))
@@ -468,6 +468,10 @@ class GitHub(Case):
         self.issues.append(dict(number=8, title='Next', body='')); self.assertIn('waiting for', self.tick())
         self.prs[0].update(state='closed', merged_at='now'); self.tick()
         self.assertEqual(self.db.execute('select status from jobs where id=?', (j['id'],)).fetchone()[0], 'merged')
+    def test_the_pr_names_whoever_reviewed_it(self):
+        self.tick(); j = self.job()
+        self.db.execute("insert into calls(job,provider,model,started,ok) values(?,'codex','m',0,0),(?,'claude','m',0,1)", (j['id'],)*2)
+        self.cli('approve', j['id'], j['sha'][:12]); self.assertIn('Claude reviewed this change', self.prs[0]['body']); self.assertNotIn('Codex', self.prs[0]['body'])
     def test_crash_after_pr_was_created_does_not_open_a_second(self):
         self.tick(); j = self.job(); real = store.update
         def die(db, table, id_, **kw):

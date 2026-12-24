@@ -80,6 +80,17 @@ Carriage returns are shown as \\x0d. Keep reasons under 120 words.
 {printable(diff)}
 {fence}"""
 
+def reviewed(db, task, jid, original, io, prompt, since):
+    """Codex's verdict. If Codex cannot run, Claude may stand in, but never for a change it had a hand in."""
+    try: return models.review(db, jid, original, io, prompt)
+    except models.Unavailable as e:
+        by = [x for x in written(db, task) if x != 'carried patch']
+        spent = db.execute('select count(*) from calls where job=? and started>=?', (jid, since)).fetchone()[0]
+        if store.get(db, 'backup_review') != 'on' or not by or not all(x.startswith('DeepSeek') for x in by) or spent >= CALLS_PER_JOB: raise
+        checkpoint(db)
+        try: return models.backup_review(db, jid, original, prompt)
+        except Failed as also: raise models.Unavailable(f'Claude could not stand in: {str(also)[-100:]} {e}')
+
 def label(s, cap):
     """AI text that will reach GitHub: one line, no live @mentions, no credentials."""
     s = ' '.join(printable(s).split())[:cap].replace('@', '@\u200b')
@@ -210,7 +221,7 @@ def work(db, project, task, job, jid, repo_api, titles=()):
         if not said:
             said = models.edit(db, jid, repo, edit_prompt(task, history, feedback, [*others, *(printable(t, 200) for t in titles)], advice))
         title, summary = label(said['title'], 60) or 'Automated change', label(said['summary'], 900)
-        sha = snapshot(repo, base, branch, f'{title}\n\n{summary}\n\nGenerated-by: FleetDuo ({editor}, Codex review)', author)
+        sha = snapshot(repo, base, branch, f'{title}\n\n{summary}\n\nGenerated-by: FleetDuo ({editor})', author)
         if not sha and not last and editor in route.LADDER[:2]:      # its correction only undid the edit
             feedback += '\nThe correction only undid that edit, so the files are back to the original.'
             continue
@@ -232,7 +243,7 @@ def work(db, project, task, job, jid, repo_api, titles=()):
             continue
         checkpoint(db)
         studio.phase(db,jid,'recheck' if attempt > 1 else 'Codex')
-        try: verdict = models.review(db, jid, original, d/'io', review_prompt(task, diff))
+        try: verdict = reviewed(db, task, jid, original, d/'io', review_prompt(task, diff), job['created'])
         except models.Unavailable as e:
             keep(db, task['id'], repo, d, base, sha, branch)
             return dict(done, status='unreviewed', note=printable(f'Tested and saved until Codex is back. {e}', 400))
@@ -274,7 +285,7 @@ def retryable(db, j):
 
 def late_review(db, project, task, job, base, say):
     """Review a saved change now that Codex may be back. No edit and no test run is repeated."""
-    jid, d = job['id'], store.JOBS/str(job['id'])
+    jid, d, began = job['id'], store.JOBS/str(job['id']), time.time()
     store.update(db, 'jobs', jid, note='Trying the review again')     # also restarts the hourly wait
     store.update(db, 'tasks', task['id'], tries=task['tries']+1)      # finish() takes this back, so only a crash counts
     redo = 'rejected' if retryable(db, job) else 'held'               # rejected queues the task again
@@ -290,7 +301,7 @@ def late_review(db, project, task, job, base, say):
             git('/', 'init', '-q', str(d/'original'))
             git(d/'original', 'fetch', '-q', '--no-tags', str(d/'pub.git'), base)      # the base alone, never the patch
             git(d/'original', 'checkout', '-q', '--detach', base)
-            verdict = models.review(db, jid, d/'original', d/'io', review_prompt(task, diff))
+            verdict = reviewed(db, task, jid, d/'original', d/'io', review_prompt(task, diff), began)
             said = label(verdict['reasons'], 1500)
             if sum(e in route.LADDER for e in written(db, task)) >= 3: redo = 'held'      # the same limit as when Codex answers at once
             state = dict(APPROVE='awaiting', REVISE=redo, HOLD='held')[verdict['verdict']]

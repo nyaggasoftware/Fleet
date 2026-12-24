@@ -277,6 +277,36 @@ class Intelligence(t.Case):
         self.assertEqual(log,[(1,'DeepSeek Flash'),(2,'DeepSeek Flash'),(3,'DeepSeek Pro')]);self.assertEqual(self.job()['status'],'awaiting')
         self.assertIn('The tests failed.',asked[1][1]);self.assertNotIn('secret log line',str(asked))
 
+    def without_codex(self, replies, *claude, on='on'):
+        """Codex refuses to run. DeepSeek is simulated, the Claude CLI is the fake one in the real sandbox."""
+        self.cli('intelligence','p','--source','app.py','--implement');self.cli('set','backup_review',on)
+        self.script(list(claude) or [{}],[dict(crash=True,says='Usage limit.')])
+        with patch.object(intelligence,'generate',side_effect=[('ok',r,100) for r in replies]):self.tick()
+        return self.job()['status'],[r['provider'] for r in self.db.execute('select provider from calls order by id')]
+
+    def test_claude_stands_in_for_codex_on_deepseeks_work(self):
+        self.assertEqual(self.without_codex([self.replacement(0,1)],dict(verdict='APPROVE')),('awaiting',['codex','claude']))
+        seen=self.log(t.store.CLAUDE_CFG)[0]['prompt'];self.assertIn('+x = 1',seen);self.assertIn('security holes',seen)
+        self.assertEqual(self.job()['review'],'Claude looked.')
+
+    def test_the_stand_in_is_off_by_default_and_never_reviews_claudes_own_work(self):
+        self.assertEqual(self.without_codex([self.replacement(0,1)],dict(verdict='APPROVE'),on='off'),('unreviewed',['codex']))
+        self.setUp();self.assertEqual(self.without_codex(['{"escalate":true}']*3,dict(files={'app.py':'x = 9\n'}),dict(verdict='APPROVE')),('unreviewed',['claude','codex']))
+
+    def test_the_stand_in_can_ask_for_a_correction_within_the_call_limit(self):
+        status,calls=self.without_codex([self.replacement(i,i+1) for i in range(3)],dict(verdict='REVISE'))
+        self.assertEqual((status,calls),('unreviewed',['codex','claude']*2+['codex']));self.assertLessEqual(len(calls),pipeline.CALLS_AFTER_DEEPSEEK)
+
+    def test_a_stand_in_that_fails_or_writes_leaves_the_change_saved(self):
+        for step in (dict(crash=True),dict(verdict='APPROVE',files={'app.py':'x = 5\n'})):
+            self.setUp();self.assertEqual(self.without_codex([self.replacement(0,1)],step),('unreviewed',['codex','claude']))
+            self.assertIn('Usage limit.',self.job()['note'])
+
+    def test_the_stand_in_also_reviews_saved_changes_later(self):
+        self.without_codex([self.replacement(0,1)],on='off');self.cli('set','backup_review','on')
+        self.script([dict(verdict='APPROVE')],[dict(crash=True)]);self.db.execute('update jobs set updated=updated-7200');self.tick()
+        self.assertEqual(self.job()['status'],'awaiting')
+
     def test_attempts_are_limited(self):
         asked,edits,_=self.run_with([self.replacement(i,i+1) for i in range(5)],[(False,'x')]*5,[])
         self.assertEqual((len(asked),edits,self.job()['status']),(3,[],'held'))
