@@ -95,7 +95,7 @@ def checked(db, name):
 
 def sensitive(text):
     return (SECRET.search(text) or HIDDEN.search(text) or '\x00' in text
-            or re.search(r'AIza[\w-]{30,}|(?i:password|api[_-]?key|token)\s*[:=]\s*(?!(?:Math\.random\(\)\.toString\(36\)|randomBytes\(\d+\)\.toString\(\x27hex\x27\)|i\.customId)(?:\.slice\(\d+(?:, ?\d+)?\))?[;,])["\x27]?[^\s]{10,}', text)
+            or re.search(r'AIza[\w-]{30,}|(?i:password|api[_-]?key|token)\s*[:=]\s*["\x27]?[^\s]{10,}', text)
             or any(os.getenv(k) and os.environ[k] in text for k in ('GEMINI_API_KEY','DEEPSEEK_API_KEY')))
 
 def allowed(path):
