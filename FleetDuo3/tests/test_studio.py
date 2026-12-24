@@ -347,6 +347,12 @@ class Intelligence(t.Case):
         self.assertEqual([m for m,_ in run([self.replacement(2,3)])],['deepseek-v4-pro'])      # one correction was enough
         late('held','held')      # three edits are the limit, also across late reviews
 
+    def test_a_late_revision_after_two_edits_leaves_one(self):
+        self.run_with([self.replacement(0,1),self.replacement(1,2)],[(False,'x'),(True,'')],['APPROVE'])
+        self.db.execute("update jobs set status='rejected',note='Handle negatives'");self.db.execute("update tasks set status='queued',next_at=0");self.db.execute('update carry set ready=2')
+        asked,edits,_=self.run_with([self.replacement(2,3)]+['bad']*3,[(True,'')]*3,['REVISE'],['x = 7\n']*2)
+        self.assertEqual(([m for m,_ in asked],edits,self.job()['status']),(['deepseek-v4-pro'],[],'held'))
+
     def test_a_persons_request_goes_to_claude_even_without_the_patch(self):
         for patch_left in (True,False):
             self.setUp();self.run_with([self.replacement(0,1)],[(True,'')],['APPROVE'])

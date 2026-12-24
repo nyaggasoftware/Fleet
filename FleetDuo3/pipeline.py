@@ -171,6 +171,8 @@ def work(db, project, task, job, jid, repo_api, titles=()):
         studio.phase(db,jid,'revision' if attempt > 1 else 'update')
         said = carried(db, task, repo) if attempt == 1 else None
         if said and said['status'] == 'revise': said, late, feedback, history = None, True, history[0]['note'], history[1:]
+        if attempt == 1 and late:      # three edits in all, also when Codex answered late
+            most = max(1, min(2, 3 - sum(e in route.LADDER for e in written(db, task)))); last = attempt == most
         reused, advice, reason = said, {}, ''
         if said: editor = 'carried patch'
         else:
