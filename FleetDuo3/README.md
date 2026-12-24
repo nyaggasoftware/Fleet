@@ -75,7 +75,7 @@ Use a disposable, already committed Git project with meaningful offline tests. S
 
 Without a goal, Claude works out from the README and code who the project is for and what they need. Use `add --tasks-only` for a project that should only do your tasks and labelled issues. Projects you add with `--helper` start no work of their own unless you run `loop` on them.
 
-`run` keeps the loop alive. Each due cycle rotates through user perspectives, evidence and creative ideas, then seeks a small regression-tested change. A new cycle starts as soon as the last one ends. Use `--hours 6` to space them out. With `auto off`, each project waits for you when a proposal is ready. Commands in another terminal:
+`run` keeps the loop alive. Each due cycle rotates through user perspectives, evidence and creative ideas, then seeks a small regression-tested change. One of them is a designer that works on the interface, README visuals and SVG logos. A new cycle starts as soon as the last one ends. Use `--hours 6` to space them out. With `auto off`, each project waits for you when a proposal is ready. Commands in another terminal:
 
     python3 fleet.py tasks
     python3 fleet.py show 1
