@@ -167,6 +167,7 @@ If Codex cannot run, for example because its plan ran out, the tested change is 
     python3 fleet.py set low_effort on         # at most 8 agents from the next pass, off by default
     python3 fleet.py set jobs_per_tick 20      # change the normal maximum
     python3 fleet.py set agents_per_project 5  # more agents on one project
+    python3 fleet.py set tests_at_once 3       # with many agents and heavy tests, the others wait their turn, 0 means no limit
     python3 fleet.py set auto off              # ship nothing without me
 
 Claude edits with Opus and Codex reviews, both at medium effort. Change with `set claude_model`, `set claude_effort` or `set codex_effort`.

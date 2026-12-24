@@ -1,5 +1,5 @@
 """Task -> free checks -> edit -> policy -> test -> review -> proposal. Publishing lives in fleet.py."""
-import ctypes, itertools, json, multiprocessing, os, re, secrets, shutil, signal, sqlite3, time
+import contextlib, ctypes, itertools, json, multiprocessing, os, re, secrets, shutil, signal, sqlite3, time
 from pathlib import Path
 import intelligence, models, route, store, studio
 from box import sandbox, wipe, Failed, Limit
@@ -29,6 +29,20 @@ def connect(db, name, github, login=None):
 def checkpoint(db):
     if store.get(db, 'paused'): raise Stopped('Paused')
 
+@contextlib.contextmanager
+def test_turn(db):
+    """Holds one of the tests_at_once places, so many agents can write while few heavy tests run. 0 means no limit."""
+    n = store.get(db, 'tests_at_once')
+    while n:
+        for i in range(n):
+            try: place = store.Lock(f'test-{i}.lock').__enter__()
+            except RuntimeError: continue      # taken
+            try: yield
+            finally: place.__exit__()
+            return
+        time.sleep(1)
+    yield
+
 def test(db, project, repo, sha):
     """Test a fresh checkout of one exact commit. The checkout is thrown away, so tests cannot change what ships."""
     d = repo.parent/('test-' + secrets.token_hex(4))
@@ -37,7 +51,7 @@ def test(db, project, repo, sha):
         git(d, 'checkout', '-q', '--detach', sha)
         mounts = [(h, '/work/' + r if r else h) for h, r in json.loads(project['ro'])]
         try:
-            code, out, err = sandbox(['bash', '-c', project['test']], d, writable=True, ro=mounts, timeout=60*store.get(db, 'test_minutes'))
+            with test_turn(db): code, out, err = sandbox(['bash', '-c', project['test']], d, writable=True, ro=mounts, timeout=60*store.get(db, 'test_minutes'))
         except Limit as e:            # any other fault is this machine's, not the code's
             return False, str(e)
         return code == 0, printable(out[-6000:] + b'\n' + err[-3000:], 6000).strip() + f'\n[exit {code}]'

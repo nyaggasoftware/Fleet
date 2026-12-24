@@ -303,6 +303,21 @@ class Swarm(Case):
         with patch.object(pipeline, 'REFILL', .2): self.assertEqual(pipeline.tick(self.db, lambda s: None, between=free), 3)
         a, c = (self.db.execute('select * from jobs where task=(select id from tasks where title=?)', (t,)).fetchone() for t in 'AC')
         self.assertEqual(self.tasks(), ['proposed']*3); self.assertLess(c['updated'], a['updated']); self.assertGreaterEqual(len(ended), 2)
+    def test_only_so_many_tests_run_at_once(self):
+        import threading
+        store.put(self.db, 'tests_at_once', 2); now, most, guard = [0], [0], threading.Lock()
+        def one():
+            with pipeline.test_turn(store.connect()):
+                with guard: now[0] += 1; most[0] = max(most[0], now[0])
+                time.sleep(.3)
+                with guard: now[0] -= 1
+        all_ = [threading.Thread(target=one) for _ in range(5)]
+        for t in all_: t.start()
+        for t in all_: t.join()
+        self.assertEqual((now, most), ([0], [2]))
+        with self.assertRaises(ValueError), pipeline.test_turn(self.db): raise ValueError
+        for _ in range(3):
+            with pipeline.test_turn(self.db): pass      # a failed test gives its place back
     def test_job_landed_by_hand_frees_its_agent_while_a_slow_job_runs(self):
         import threading
         self.project(self.repo(), task='A'); self.cli('task', 'p', 'B'); self.cli('task', 'p', 'C')
