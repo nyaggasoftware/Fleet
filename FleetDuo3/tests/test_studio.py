@@ -503,6 +503,19 @@ class Intelligence(t.Case):
             self.assertEqual(intelligence.ask(self.db,cfg,1,'implement','slow',86400),'slow')
         self.assertEqual(calls,['slow','quick'])
 
+    def test_a_correction_sees_its_own_files_and_errors(self):
+        self.commit(self.repo_path,{'src/a.py':b'colour = 1\n','src/b.py':b'colour = 2\n','private/no.py':b'n = 1\n'})
+        self.commit(self.repo_path,{'src/new.py':b'n = 1\n'})
+        self.cli('intelligence','p','--source','src/','--implement')
+        project=self.db.execute('select * from projects').fetchone(); prompts=[]
+        said='The tests failed:\nsrc/new.py:3: error: no such thing\nprivate/no.py:1: error: hidden\nsrc/a.py quoted\n  private line'
+        with patch.object(intelligence,'ROOM',2030),patch.object(intelligence,'ask',side_effect=lambda *a,**k:prompts.append(a[4]) or ''):
+            for correction in (False,True):intelligence.prepare(self.db,project,dict(source='you',title='Fix colour',body=''),self.repo_path,1,direct=True,correction=correction,feedback=said if correction else '')
+        self.assertNotIn('src/new.py',prompts[0].split('"files"')[1].split('"src/a.py"')[0])
+        sent=json.loads(prompts[1][prompts[1].index('{"task"'):])
+        self.assertEqual(next(iter(sent['files'])),'src/new.py')
+        self.assertEqual(sent['turned_down'],'The tests failed.\nsrc/new.py:3: error: no such thing')
+
     def test_deepseek_cannot_override_hold(self):
         self.direct_job([self.replacement(0,42)],verdict='HOLD')
         self.assertEqual(self.job()['status'],'held')

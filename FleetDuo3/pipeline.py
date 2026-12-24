@@ -200,8 +200,7 @@ def work(db, project, task, job, jid, repo_api, titles=()):
                 advice = intelligence.prepare(db, project, task, repo, jid, direct=True, correction=bool(feedback), others=others,      # PR titles by other people stay with Claude
                    
                     model=store.get(db, 'deepseek_pro_model' if writer == 'DeepSeek Pro' else 'deepseek_flash_model'),
-                    # Raw test output can quote files the owner did not share, so only the fact of a failure leaves.
-                    feedback='The tests failed.' if feedback.startswith('The tests failed:') else feedback,
+                    feedback=feedback,
                     failed=[printable(h['note'], 600) for h in history])
                 checkpoint(db)
                 said, why = intelligence.implement(db, project['name'], repo, advice)

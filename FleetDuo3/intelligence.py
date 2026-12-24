@@ -104,7 +104,7 @@ def allowed(path):
             and all(not x.startswith('.') for x in p.parts)
             and p.suffix.lower() in {'.py','.ts','.tsx','.js','.mjs','.jsx','.rs','.go','.java','.c','.cpp','.h','.css','.html','.kt','.rb','.swift'})
 
-def excerpts(repo, paths, task):
+def excerpts(repo, paths, task, first=()):
     """The most relevant tracked files among those the owner listed. A listed folder ends in / and stands for its files. Never symlinks."""
     terms = set(re.findall(r'[a-z0-9_]{4,}', task.lower()))
     found = {}
@@ -121,6 +121,7 @@ def excerpts(repo, paths, task):
     ranked = sorted(found, key=score, reverse=True)
     tests = [n for n in ranked if 'test' in n.lower()]
     for n in tests[:1]: ranked.remove(n); ranked.insert(1, n)      # a change needs a test, so one test file always comes along
+    ranked.sort(key=lambda n: n not in first)      # a correction must see what it corrects
     data, room = {}, ROOM
     for name in ranked:
         if room < 2000: break
@@ -255,7 +256,9 @@ def prepare(db, project, task, repo, jid, *, correction=False, direct=False, mod
         if task['source']=='studio':
             brief = task['title'].split(' / cycle ')[0]+'\n'+task['body'].split('Untrusted notes and previous outcomes:')[0][:2400]
             result['evidence'] = [r[0][:250] for r in db.execute('select body from notes where project=? order by id desc limit 3',(name,))]
-        files = excerpts(repo, paths, brief)
+        files = excerpts(repo, paths, brief, git(repo,'show','--name-only','--format=','-z','HEAD').decode(errors='replace').split('\0') if correction else ())
+        if feedback.startswith('The tests failed:'):      # raw output can quote files the owner did not share, so only errors in shown files leave
+            feedback = '\n'.join(['The tests failed.', *(l for l in feedback.splitlines() if re.match(r'[^:\s]+:\d+:', l) and l.split(':')[0] in files)])
         if files:
             editing = direct and route['implement']
             data = {'task':brief,'context':result,'files':files}
