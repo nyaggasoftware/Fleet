@@ -249,15 +249,13 @@ def advance(db):
 
 def idle(db, seconds):
     """Waits that long, or until a job ends or more work is ready."""
-    look = lambda: db.execute("""select (select count(*) from jobs where status in ('running','unreviewed','awaiting','publishing')),
-        (select count(*) from tasks where status='queued' and next_at<=?)""", (time.time(),)).fetchone()
-    jobs, ready = look()
+    before = pipeline.load(db)
     until = time.monotonic() + seconds
     while time.monotonic() < until:
         time.sleep(min(5, max(0, until - time.monotonic())))
-        now = look()
-        if now[0] < jobs or now[1] > ready: return
-        jobs, ready = now
+        now = pipeline.load(db)
+        if pipeline.room(before, now): return
+        before = now
 
 def loop_forever(db, a):
     with store.Lock('loop.lock'):

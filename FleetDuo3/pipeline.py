@@ -416,25 +416,30 @@ def _worker(parent, fn, *job):
     db = store.connect()                            # SQLite connections must not cross a fork
     fn(db, *job)
 
-def ready(db):
-    return db.execute("select count(*) from tasks where status='queued' and next_at<=?", (time.time(),)).fetchone()[0]
+def load(db):
+    """Agents in use, and tasks ready to start."""
+    return tuple(db.execute(f"""select (select count(*) from jobs where status in {store.LIVE}),
+        (select count(*) from tasks where status='queued' and next_at<=?)""", (time.time(),)).fetchone())
+
+def room(old, new): return new[0] < old[0] or new[1] > old[1]
 
 def _tick(db, say, between=None):
     workers = []
     try:
         started = _start(db, say, workers) or 0
-        waiting = ready(db)
+        before = load(db)
         while between and workers:
             time.sleep(REFILL)
             alive = [w for w in workers if w.is_alive()]
             ended, workers[:] = len(alive) < len(workers), alive
-            if not ended and ready(db) <= waiting: continue
+            now = load(db)
+            if not ended and not room(before, now): before = now; continue      # a job landed by hand frees its agent too
             try:
                 if ended: between(); tidy(db)
                 if not store.get(db, 'paused'): started += _start(db, say, workers) or 0
                 store.put(db, 'tick_finished', time.time())
             except Exception as e: say(printable(f'{type(e).__name__}: {e}', 300))      # must not stop the jobs still running
-            waiting = ready(db)
+            before = load(db)
         for w in workers: w.join()
         return started
     finally:

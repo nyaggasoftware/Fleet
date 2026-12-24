@@ -303,6 +303,17 @@ class Swarm(Case):
         with patch.object(pipeline, 'REFILL', .2): self.assertEqual(pipeline.tick(self.db, lambda s: None, between=free), 3)
         a, c = (self.db.execute('select * from jobs where task=(select id from tasks where title=?)', (t,)).fetchone() for t in 'AC')
         self.assertEqual(self.tasks(), ['proposed']*3); self.assertLess(c['updated'], a['updated']); self.assertGreaterEqual(len(ended), 2)
+    def test_job_landed_by_hand_frees_its_agent_while_a_slow_job_runs(self):
+        import threading
+        self.project(self.repo(), task='A'); self.cli('task', 'p', 'B'); self.cli('task', 'p', 'C')
+        store.put(self.db, 'jobs_per_tick', 9); store.put(self.db, 'agents_per_project', 2)
+        self.script([dict(by={'A': dict(files={'A.py': '1\n'}, title='A', sleep=9), 'B': dict(files={'B.py': '1\n'}, title='B'), 'C': dict(files={'C.py': '1\n'}, title='C')})])
+        by_hand = threading.Timer(1.5, lambda: store.connect().execute("update jobs set status='rejected' where status='awaiting'"))
+        def ended():
+            if not by_hand.ident: by_hand.start()
+        with patch.object(pipeline, 'REFILL', .2): self.assertEqual(pipeline.tick(self.db, lambda s: None, between=ended), 3)
+        a, c = (self.db.execute('select * from jobs where task=(select id from tasks where title=?)', (t,)).fetchone() for t in 'AC')
+        self.assertLess(c['updated'], a['updated'])
     def test_agents_work_side_by_side_and_all_land_with_one_edit_each(self):
         r = self.repo(); self.project(r, task='A'); self.cli('task', 'p', 'B'); self.cli('task', 'p', 'C'); self.cli('task', 'p', 'D')
         self.agents(3, {k: {k + '.py': '1\n'} for k in 'ABCD'}); self.tick()
