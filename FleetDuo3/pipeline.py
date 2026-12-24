@@ -87,7 +87,8 @@ def reviewed(db, task, jid, original, io, prompt, backup):
         by = [x for x in written(db, task) if x != 'carried patch']
         if store.get(db, 'paused') or not backup or not by or not all(x.startswith('DeepSeek') for x in by): raise
         try: return models.backup_review(db, jid, original, prompt)
-        except Exception as also:      # whatever broke, the tested change must survive raise models.Unavailable(f'Claude could not stand in: {str(also)[-100:]} {e}')
+        except Exception as also:      # whatever broke, the tested change must survive
+            raise models.Unavailable(f'Claude could not stand in: {str(also)[-100:]} {e}')
 
 def label(s, cap):
     """AI text that will reach GitHub: one line, no live @mentions, no credentials."""
