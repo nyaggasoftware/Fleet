@@ -293,6 +293,16 @@ class Swarm(Case):
     def passes(self, n):
         for _ in range(n): self.tick(); fleet.autopilot(self.db, lambda s: None)
     def tasks(self): return [r[0] for r in self.db.execute('select status from tasks order by id')]
+    def test_free_agents_get_work_while_a_slow_job_runs(self):
+        r = self.repo(); self.project(r, task='A'); self.cli('task', 'p', 'B'); self.cli('task', 'p', 'C')
+        store.put(self.db, 'jobs_per_tick', 9); store.put(self.db, 'agents_per_project', 2)
+        self.script([dict(by={'A': dict(files={'A.py': '1\n'}, title='A', sleep=9), 'B': dict(files={'B.py': '1\n'}, title='B'), 'C': dict(files={'C.py': '1\n'}, title='C')})])
+        ended = []
+        def free():
+            ended.append(1); self.db.execute("update jobs set status='merged' where status='awaiting'")
+        with patch.object(pipeline, 'REFILL', .2): self.assertEqual(pipeline.tick(self.db, lambda s: None, between=free), 3)
+        a, c = (self.db.execute('select * from jobs where task=(select id from tasks where title=?)', (t,)).fetchone() for t in 'AC')
+        self.assertEqual(self.tasks(), ['proposed']*3); self.assertLess(c['updated'], a['updated']); self.assertGreaterEqual(len(ended), 2)
     def test_agents_work_side_by_side_and_all_land_with_one_edit_each(self):
         r = self.repo(); self.project(r, task='A'); self.cli('task', 'p', 'B'); self.cli('task', 'p', 'C'); self.cli('task', 'p', 'D')
         self.agents(3, {k: {k + '.py': '1\n'} for k in 'ABCD'}); self.tick()

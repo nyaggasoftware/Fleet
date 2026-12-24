@@ -395,8 +395,9 @@ def sync(db, project, api):
 def used(db):
     return db.execute('select count(*) n from calls where started>?', (time.time()-86400,)).fetchone()['n']
 
-def tick(db, say=print):
-    """One pass. No task means no model call. Returns how many jobs it started."""
+def tick(db, say=print, between=None):
+    """One pass. No task means no model call. Returns how many jobs it started.
+    With between, called whenever a job ends, free agents get new work while the others are still busy."""
     started = 0
     with store.Lock('run.lock'):
         store.put(db, 'tick_started', time.time())
@@ -404,7 +405,7 @@ def tick(db, say=print):
         for item in db.execute("select id,sha from jobs where status='publishing'"):
             say(f"Publication incomplete. Reconcile or retry approve {item['id']} {item['sha'][:12]}")
         if store.get(db, 'paused'): say('Paused')
-        else: started = _tick(db, say) or 0
+        else: started = _tick(db, say, between) or 0
         tidy(db)
         store.put(db, 'tick_finished', time.time())
     return started
@@ -415,11 +416,25 @@ def _worker(parent, fn, *job):
     db = store.connect()                            # SQLite connections must not cross a fork
     fn(db, *job)
 
-def _tick(db, say):
-    # shortcut: the pass waits for its slowest job, use a rolling pool if idle slots start to matter
+def ready(db):
+    return db.execute("select count(*) from tasks where status='queued' and next_at<=?", (time.time(),)).fetchone()[0]
+
+def _tick(db, say, between=None):
     workers = []
     try:
-        started = _start(db, say, workers)
+        started = _start(db, say, workers) or 0
+        waiting = ready(db)
+        while between and workers:
+            time.sleep(REFILL)
+            alive = [w for w in workers if w.is_alive()]
+            ended, workers[:] = len(alive) < len(workers), alive
+            if not ended and ready(db) <= waiting: continue
+            try:
+                if ended: between(); tidy(db)
+                if not store.get(db, 'paused'): started += _start(db, say, workers) or 0
+                store.put(db, 'tick_finished', time.time())
+            except Exception as e: say(printable(f'{type(e).__name__}: {e}', 300))      # must not stop the jobs still running
+            waiting = ready(db)
         for w in workers: w.join()
         return started
     finally:
@@ -428,11 +443,13 @@ def _tick(db, say):
         for w in workers: w.join()
 
 LOW_EFFORT_AGENTS = 8
+REFILL = 5      # seconds, enough for a new worker to have claimed its task
 
 def _start(db, say, workers):
     if shutil.disk_usage(store.ROOT).free < store.get(db, 'min_free_gb') * 2**30: return say('Too little free disk')
     slots, limit = store.get(db, 'jobs_per_tick'), store.get(db, 'max_calls_day')
     if store.get(db, 'low_effort') == 'on': slots = min(slots, LOW_EFFORT_AGENTS)
+    slots -= len(workers)
     started = 0
     projects = db.execute("""select p.* from projects p order by
         (select max(created) from jobs j where j.project=p.name) nulls first, p.created, p.name""").fetchall()
@@ -448,7 +465,7 @@ def _start(db, say, workers):
         except Exception as e:        # one broken project must not stop the others
             pending.pop(name)
             say(f"{name}: {printable(str(e), 300)}")
-    reserved = 0      # by workers of this pass, whose calls are not in the table yet
+    reserved = sum(most_calls(db, w.name) for w in workers)      # by running workers, whose calls are not all in the table yet
     def broke(name=None): return limit and used(db) + reserved + most_calls(db, name) > limit
     def full():
         if started >= slots or store.get(db, 'paused'): return True
@@ -456,8 +473,8 @@ def _start(db, say, workers):
             say('Daily CLI invocation limit reached')
             return True
     def launch(fn, *job):
-        if slots == 1: return fn(db, *job, say)
-        w = multiprocessing.get_context('fork').Process(target=_worker, args=(os.getpid(), fn, *job, say))
+        if slots == 1 and not workers: return fn(db, *job, say)
+        w = multiprocessing.get_context('fork').Process(target=_worker, args=(os.getpid(), fn, *job, say), name=job[0]['name'])
         w.start(); workers.append(w)
         nonlocal reserved; reserved += most_calls(db, job[0]['name'])
     head = lambda name, p: apis[name].head() if name in apis else text(p['path'], 'rev-parse', 'HEAD')

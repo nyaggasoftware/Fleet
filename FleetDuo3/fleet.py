@@ -243,7 +243,7 @@ def autopilot(db, say=print):
         except (RuntimeError, OSError) as e: say(f"{j['project']} job {j['id']}: {printable(str(e), 300)}")
 
 def advance(db):
-    started = pipeline.tick(db)
+    started = pipeline.tick(db, between=lambda: autopilot(db))
     autopilot(db)
     return started
 
