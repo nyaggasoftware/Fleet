@@ -293,9 +293,17 @@ class Intelligence(t.Case):
         self.assertEqual(self.without_codex([self.replacement(0,1)],dict(verdict='APPROVE'),on='off'),('unreviewed',['codex']))
         self.setUp();self.assertEqual(self.without_codex(['{"escalate":true}']*3,dict(files={'app.py':'x = 9\n'}),dict(verdict='APPROVE')),('unreviewed',['claude','codex']))
 
-    def test_the_stand_in_can_ask_for_a_correction_within_the_call_limit(self):
-        status,calls=self.without_codex([self.replacement(i,i+1) for i in range(3)],dict(verdict='REVISE'))
-        self.assertEqual((status,calls),('unreviewed',['codex','claude']*2+['codex']));self.assertLessEqual(len(calls),pipeline.CALLS_AFTER_DEEPSEEK)
+    def test_the_stand_in_can_ask_for_corrections_within_the_call_limit(self):
+        three=[self.replacement(i,i+1) for i in range(3)]
+        for limit,replies,claude,calls in ((0,three,[],['codex','claude']*3),(5,three[:2],[],['codex','claude']*2),
+                (6,[*three[:2],'{"escalate":true}'],[dict(verdict='REVISE')]*2+[dict(files={'app.py':'x = 9\n'})],['codex','claude']*2+['claude','codex'])):
+            self.setUp();self.cli('set','max_calls_day',limit)
+            status,made=self.without_codex(replies,*(claude or [dict(verdict='REVISE')]))
+            self.assertEqual(made,calls);self.assertIn(status,('held','unreviewed'));self.assertLessEqual(len(made),pipeline.most_calls(self.db,'p'))
+
+    def test_a_broken_gateway_key_does_not_lose_the_tested_change(self):
+        with patch.object(models,'backup_review',side_effect=PermissionError('key')):
+            self.assertEqual(self.without_codex([self.replacement(0,1)])[0],'unreviewed')
 
     def test_a_stand_in_that_fails_or_writes_leaves_the_change_saved(self):
         for step in (dict(crash=True),dict(verdict='APPROVE',files={'app.py':'x = 5\n'})):
