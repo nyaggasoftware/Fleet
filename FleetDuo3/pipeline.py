@@ -1,12 +1,13 @@
 """Task -> free checks -> edit -> policy -> test -> review -> proposal. Publishing lives in fleet.py."""
 import ctypes, itertools, json, multiprocessing, os, re, secrets, shutil, signal, sqlite3, time
 from pathlib import Path
-import intelligence, models, store, studio
+import intelligence, models, route, store, studio
 from box import sandbox, wipe, Failed, Limit
 from github import Repo
 from gitops import Hold, SECRET, git, text, snapshot, policy, patch, printable, escaping_link
 
 CALLS_PER_JOB = 4            # hard ceiling: two edits and two reviews
+CALLS_AFTER_DEEPSEEK = 5     # three reviews, and Claude for the last two edits
 class Stopped(Exception): pass
 
 def is_helper(db, name): return db.execute('select fork from helpers where project=?', (name,)).fetchone()
@@ -105,9 +106,35 @@ def carried(db, task, repo):
     except Failed:
         git(repo, 'reset', '-q', '--hard'); git(repo, 'clean', '-fdxq')
         return None
-    if row['ready'] == 2: return dict(status='revise')
+    if row['ready'] == 2:
+        git(repo, '-c', 'user.name=FleetDuo', '-c', 'user.email=fleetduo@localhost', 'commit', '-qm', 'Reviewed change')      # so that dropping a clashing correction keeps it
+        return dict(status='revise')
     old = db.execute("select title,summary from jobs where task=? and sha<>'' order by id desc", (task['id'],)).fetchone()
     return dict(status='changed', title=old['title'].replace('\u200b', ''), summary=old['summary'].replace('\u200b', ''))
+
+def most_calls(db, name):
+    """What one job may use at most. A daily limit too small for a third attempt means two attempts, not a standstill."""
+    limit = store.get(db, 'max_calls_day')
+    return CALLS_AFTER_DEEPSEEK if intelligence.routing(db, name)['implement'] and not 0 < limit < CALLS_AFTER_DEEPSEEK else CALLS_PER_JOB
+
+def written(db, task):
+    """Who made each edit of this task so far, oldest first."""
+    return [r[0] for r in db.execute("select e.editor from edit_log e join jobs j on j.id=e.job where j.task=? and e.reason<>'planned' order by e.job,e.attempt", (task['id'],))]
+
+def resumes(db, task):
+    """Who answers a late Codex review: whoever wrote the change if this is its first correction, else the next model up."""
+    wrote = written(db, task)
+    if not wrote or wrote[-1] not in route.LADDER: return 'Claude'
+    return wrote[-1] if wrote.count(wrote[-1]) == 1 else route.above(wrote[-1])
+
+def fitting(db, project, jid, repo):
+    """Changes by other agents, not shipped yet, that still apply to this checkout. An edit that breaks one of them clashes with it."""
+    fits = set()
+    for r in db.execute(f"select j.id,c.patch from jobs j join carry c on c.task=j.task where j.key=? and j.id<>? and j.status in {store.LIVE + ('published',)}", (project['key'], jid)).fetchall():
+        f = repo.parent/'other.patch'; f.write_bytes(r['patch'])
+        try: git(repo, 'apply', '--check', str(f)); fits.add(r['id'])
+        except Failed: pass
+    return fits
 
 def work(db, project, task, job, jid, repo_api, titles=()):
     d = store.JOBS/str(jid)
@@ -135,38 +162,58 @@ def work(db, project, task, job, jid, repo_api, titles=()):
                          (task['id'], jid)).fetchall()
     others = [printable(r[0], 200) for r in db.execute(f"""select coalesce(nullif(j.title,''),t.title) from jobs j join tasks t on t.id=j.task
         where j.key=? and j.id<>? and j.status in {store.LIVE + ('published',)}""", (project['key'], jid))]
-    feedback = ''
-    editor = None
-    for last in (False, True):
+    person = any(h['note'].startswith(REDO['rejected']) for h in history)      # someone asked on a PR: Claude answers, even if the patch no longer fits
+    feedback, editor, attempt, most, late = '', None, 0, 2, False      # late: Codex answered after the job had ended
+    while attempt < most:
+        attempt += 1
+        last = attempt == most
         checkpoint(db)
-        studio.phase(db,jid,'revision' if last else 'update')
-        reused = None if last else carried(db, task, repo)
-        if reused and reused['status'] == 'revise': reused, feedback, history = None, history[0]['note'], history[1:]
-        advice = {}
-        said = reused
-        reason = ''
-        correcting = last and editor=='DeepSeek' and feedback.startswith('The tests failed:')
-        if not (last or reused or feedback) or correcting:
-            studio.phase(db,jid,'brief')
-            direct = correcting or not (history or others or titles or len(task['body']) > 2400 and task['source']!='studio')
-            advice = intelligence.prepare(db, project, task, repo, jid, correction=correcting, direct=direct)
-            checkpoint(db)
-            if '_scope' in advice:
-                said, reason = intelligence.implement(db, project['name'], repo, advice)
-                if not said: advice.pop('draft',None)
-            elif not direct:
-                reason = 'coordination, prior attempts or long task'
-        if said:
-            editor = 'carried patch' if reused else 'DeepSeek'
+        studio.phase(db,jid,'revision' if attempt > 1 else 'update')
+        said = carried(db, task, repo) if attempt == 1 else None
+        if said and said['status'] == 'revise': said, late, feedback, history = None, True, history[0]['note'], history[1:]
+        if attempt == 1 and late:      # three edits in all, also when Codex answered late
+            most = max(1, min(2, 3 - sum(e in route.LADDER for e in written(db, task)))); last = attempt == most
+        reused, advice, reason = said, {}, ''
+        if said: editor = 'carried patch'
         else:
-            editor = 'Claude'
-            reason = reason or ('revision' if feedback else 'default or no eligible files')
-        db.execute('insert into edit_log values(?,?,?,?)',(jid,int(last)+1,editor,reason))
+            direct = intelligence.routing(db, project['name'])['implement']
+            if attempt == 1:
+                level = route.difficulty(task, len(history))
+                writer = 'Claude' if person or not direct else resumes(db, task) if late else route.choose(db, jid, level)
+            elif attempt == 2 and not late: writer = editor if editor in route.LADDER else 'Claude'      # whoever wrote it gets one correction
+            else: writer = route.above(editor)
+            if attempt == 1 and not late and writer != 'Claude' and most_calls(db, project['name']) > CALLS_PER_JOB: most = 3
+            while writer != 'Claude' and not said:
+                studio.phase(db,jid,writer)
+                advice = intelligence.prepare(db, project, task, repo, jid, direct=True, correction=bool(feedback), others=others,      # PR titles by other people stay with Claude
+                   
+                    model=store.get(db, 'deepseek_pro_model' if writer == 'DeepSeek Pro' else 'deepseek_flash_model'),
+                    # Raw test output can quote files the owner did not share, so only the fact of a failure leaves.
+                    feedback='The tests failed.' if feedback.startswith('The tests failed:') else feedback,
+                    failed=[printable(h['note'], 600) for h in history])
+                checkpoint(db)
+                said, why = intelligence.implement(db, project['name'], repo, advice)
+                if said and not fitting(db, project, jid, original) <= fitting(db, project, jid, repo):      # asked now, so work saved meanwhile counts
+                    git(repo, 'reset', '-q', '--hard'); said, why, clash = None, "clashes with another agent's change", True
+                else: clash = False
+                if said: editor = writer
+                else: reason = f'{writer}: {why}'; writer = 'Claude' if clash else route.above(writer); advice.pop('draft', None)
+            if not said:
+                if not (reason or feedback or person):
+                    studio.phase(db,jid,'brief')
+                    advice = intelligence.prepare(db, project, task, repo, jid)
+                    checkpoint(db)
+                editor = 'Claude'
+                if attempt == 1: most = 2
+                studio.phase(db,jid,'Claude')
+        route.note(db, jid, attempt, editor, reason or ('carried over' if said else 'correction' if attempt > 1 else 'revision' if feedback else route.LEVELS[level]))
         if not said:
-            studio.phase(db,jid,'Claude')
             said = models.edit(db, jid, repo, edit_prompt(task, history, feedback, [*others, *(printable(t, 200) for t in titles)], advice))
         title, summary = label(said['title'], 60) or 'Automated change', label(said['summary'], 900)
         sha = snapshot(repo, base, branch, f'{title}\n\n{summary}\n\nGenerated-by: FleetDuo ({editor}, Codex review)', author)
+        if not sha and not last and editor in route.LADDER[:2]:      # its correction only undid the edit
+            feedback += '\nThe correction only undid that edit, so the files are back to the original.'
+            continue
         if said['status'] in ('skip', 'wait') or not sha:
             if sha: raise Hold(f"Editor said {said['status']} but changed files")
             if said['status'] == 'wait' and not feedback and task['source'] != 'studio':
@@ -176,15 +223,15 @@ def work(db, project, task, job, jid, repo_api, titles=()):
         names = git(repo, 'diff', '--name-only', '-z', '--no-renames', base, sha).decode(errors='replace').split('\0')
         for _, inside in json.loads(project['ro']):       # tests would see the shared folder, not the change
             if inside and any(n == inside or n.startswith(inside + '/') for n in names): raise Hold(f'Changes {inside}, which --ro replaces during tests')
-        studio.phase(db,jid,'retest' if last else 'tests')
+        studio.phase(db,jid,'retest' if attempt > 1 else 'tests')
         ok, tail = test(db, project, repo, sha)
         done = dict(sha=sha, title=title, summary=summary, tests=tail)
         if not ok:
-            if last: return dict(done, status='held', note='Tests still fail after one correction')
+            if last: return dict(done, status='held', note=f'Tests still fail after {attempt} attempts')
             feedback = 'The tests failed:\n' + tail
             continue
         checkpoint(db)
-        studio.phase(db,jid,'recheck' if last else 'Codex')
+        studio.phase(db,jid,'recheck' if attempt > 1 else 'Codex')
         try: verdict = models.review(db, jid, original, d/'io', review_prompt(task, diff))
         except models.Unavailable as e:
             keep(db, task['id'], repo, d, base, sha, branch)
@@ -245,8 +292,10 @@ def late_review(db, project, task, job, base, say):
             git(d/'original', 'checkout', '-q', '--detach', base)
             verdict = models.review(db, jid, d/'original', d/'io', review_prompt(task, diff))
             said = label(verdict['reasons'], 1500)
+            if sum(e in route.LADDER for e in written(db, task)) >= 3: redo = 'held'      # the same limit as when Codex answers at once
             state = dict(APPROVE='awaiting', REVISE=redo, HOLD='held')[verdict['verdict']]
-            result = dict(status=state, review=said, note='Passed.' if state == 'awaiting' else said[:300])
+            if verdict['verdict'] == 'REVISE': db.execute('update carry set ready=2 where task=?', (task['id'],))      # the next job corrects this patch
+            result = dict(status=state, review=said, note='Passed.' if state == 'awaiting' else said if verdict['verdict'] == 'REVISE' else said[:300])
     except Hold as e: result = dict(status='held', note=str(e))
     except models.Unavailable as e:
         result = dict(status='unreviewed', note=printable(f'Tested and saved until Codex is back. {e}', 400))
@@ -388,15 +437,18 @@ def _start(db, say, workers):
         except Exception as e:        # one broken project must not stop the others
             pending.pop(name)
             say(f"{name}: {printable(str(e), 300)}")
+    reserved = 0      # by workers of this pass, whose calls are not in the table yet
+    def broke(name=None): return limit and used(db) + reserved + most_calls(db, name) > limit
     def full():
         if started >= slots or store.get(db, 'paused'): return True
-        if limit and used(db) + CALLS_PER_JOB*(len(workers)+1) > limit:
+        if broke():
             say('Daily CLI invocation limit reached')
             return True
     def launch(fn, *job):
         if slots == 1: return fn(db, *job, say)
         w = multiprocessing.get_context('fork').Process(target=_worker, args=(os.getpid(), fn, *job, say))
         w.start(); workers.append(w)
+        nonlocal reserved; reserved += most_calls(db, job[0]['name'])
     head = lambda name, p: apis[name].head() if name in apis else text(p['path'], 'rev-parse', 'HEAD')
     for j in db.execute("select * from jobs where status='unreviewed' and updated<? order by id", (time.time()-3600,)).fetchall():
         p = pending.get(j['project'])
@@ -417,6 +469,7 @@ def _start(db, say, workers):
         for name, p in list(pending.items()):
             if full(): return started
             try:
+                if broke(name): del everyone[name], pending[name]; say(f'{name}: not enough of the daily CLI limit left for one job'); continue
                 if busy[name] >= agents: continue
                 if source == 'studio': studio.seed(db, p)
                 task = db.execute(f"""select * from tasks where project=? and source=? and status='queued' and next_at<=?
@@ -435,7 +488,7 @@ def _start(db, say, workers):
                         say(f"{name}: {free[name][0]}: {printable(str(e), 300)}"); free[name] = [x for x in free[name] if x != free[name][0]]
                 if not free[name]: everyone.pop(name); continue
             except Exception as e:        # one broken project must not stop the others
-                pending.pop(name, None); everyone.pop(name)
+                pending.pop(name, None); everyone.pop(name, None)
                 say(f"{name}: {printable(str(e), 300)}"); continue
             started += 1; busy[name] += 1; claimed.add(task['id'])
             launch(run_task, p, task, base, api, prs[name][1], free[name].pop(0))

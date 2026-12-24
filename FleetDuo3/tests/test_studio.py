@@ -3,7 +3,7 @@ import unittest,shutil,json
 from types import SimpleNamespace
 from unittest.mock import patch,MagicMock
 import test_all as t
-import fleet,store,studio,models,pipeline,intelligence
+import fleet,store,studio,models,pipeline,intelligence,route
 
 class Product(t.Case):
     def setUp(self):
@@ -259,6 +259,176 @@ class Intelligence(t.Case):
         self.assertIn('+x = 2',prompt)
         self.assertEqual(self.job()['status'],'awaiting')
 
+    def run_with(self, replies, tests, verdicts, claude=()):
+        """Simulated providers. Returns the DeepSeek models and prompts, the Claude prompts, and the editors logged."""
+        self.cli('intelligence','p','--source','app.py','--implement')
+        asked,edits,claude=[],[],list(claude)
+        def generate(kind,model,key,prompt):asked.append((model,prompt));return 'ok',replies.pop(0),100
+        def edit(db,job,repo,prompt):edits.append(prompt);(repo/'app.py').write_text(claude.pop(0));return dict(status='changed',title='C',summary='c')
+        with patch.object(intelligence,'generate',generate),patch.object(models,'edit',edit), \
+             patch.object(pipeline,'test',side_effect=[(True,''),*tests]), \
+             patch.object(models,'review',side_effect=[dict(verdict=v,reasons='Handle negatives') for v in verdicts]):
+            self.tick()
+        return asked,edits,[tuple(r) for r in self.db.execute('select attempt,editor from edit_log where job=? order by attempt',(self.job()['id'],))]
+
+    def test_a_second_failure_moves_to_a_stronger_model(self):
+        asked,edits,log=self.run_with([self.replacement(0,1),self.replacement(1,2),self.replacement(2,3)],[(False,'secret log line')]*2+[(True,'')],['APPROVE'])
+        self.assertEqual([m for m,_ in asked],['deepseek-flash','deepseek-flash','deepseek-v4-pro']);self.assertEqual(edits,[])
+        self.assertEqual(log,[(1,'DeepSeek Flash'),(2,'DeepSeek Flash'),(3,'DeepSeek Pro')]);self.assertEqual(self.job()['status'],'awaiting')
+        self.assertIn('The tests failed.',asked[1][1]);self.assertNotIn('secret log line',str(asked))
+
+    def test_attempts_are_limited(self):
+        asked,edits,_=self.run_with([self.replacement(i,i+1) for i in range(5)],[(False,'x')]*5,[])
+        self.assertEqual((len(asked),edits,self.job()['status']),(3,[],'held'))
+
+    def test_editor_gets_the_reviewers_reasons_once(self):
+        asked,edits,_=self.run_with([self.replacement(0,1),self.replacement(1,2),'{"escalate":true}'],[(True,'')]*3,['REVISE','REVISE','APPROVE'],['x = 9\n'])
+        self.assertIn('Handle negatives',asked[1][1]);self.assertIn('Handle negatives',edits[0]);self.assertEqual(self.job()['status'],'awaiting')
+
+    def test_a_small_daily_limit_means_two_attempts_not_a_standstill(self):
+        self.cli('set','max_calls_day',4)
+        asked,_,_=self.run_with([self.replacement(0,1),self.replacement(1,2)],[(False,'x')]*2,[])
+        self.assertEqual((len(asked),self.job()['status']),(2,'held'))
+        self.assertEqual([pipeline.most_calls(self.db,n) for n in ('p','unrelated')],[4,4])
+        self.cli('set','max_calls_day',0);self.assertEqual([pipeline.most_calls(self.db,n) for n in ('p','unrelated')],[5,4])
+
+    def test_a_project_that_needs_more_calls_does_not_block_the_others(self):
+        self.cli('intelligence','p','--source','app.py','--implement');self.cli('loop','p','--off')
+        self.project(self.repo(),name='q');self.cli('set','max_calls_day',5);self.cli('set','jobs_per_tick',5)
+        self.db.execute("insert into calls(job,provider,model,started) values(0,'claude','m',?)",(t.time.time(),))
+        def started():
+            with patch.object(pipeline.multiprocessing,'get_context') as ctx:pipeline._start(self.db,lambda *_:None,[])
+            return [c.kwargs['args'][2]['name'] for c in ctx.return_value.Process.call_args_list]
+        self.assertEqual(started(),['q'])
+        self.db.execute("update tasks set status='done'");self.cli('loop','q');self.assertEqual(started(),['q'])      # nobody queued work, so q finds its own in a later round
+
+    def test_flash_and_pro_stay_different_models(self):
+        with patch.dict(t.os.environ,DEEPSEEK_MODEL='deepseek-v4-pro'):
+            asked,_,_=self.run_with([self.replacement(0,1),self.replacement(1,2),self.replacement(2,3)],[(False,'x')]*2+[(True,'')],['APPROVE'])
+        self.assertEqual([m for m,_ in asked],['deepseek-flash']*2+['deepseek-v4-pro'])
+
+    def test_claude_never_gets_more_than_two_attempts_in_a_job(self):
+        asked,edits,_=self.run_with(['bad','bad'],[(False,'x')]*5,[],['x = 1\n','x = 2\n','x = 3\n'])
+        self.assertEqual((len(asked),len(edits),self.job()['status']),(2,2,'held'))
+
+    def test_an_earlier_failure_starts_higher_and_says_why(self):
+        self.run_with([self.replacement(0,1)],[(True,'')],['HOLD'])
+        self.db.execute("update jobs set note='Broke the parser'");self.db.execute("update tasks set status='queued'")
+        self.cli('set','share_flash',0);self.cli('set','share_pro',100)
+        asked,_,log=self.run_with([self.replacement(0,2)],[(True,'')],['APPROVE'])
+        self.assertEqual((asked[0][0],log),('deepseek-v4-pro',[(1,'DeepSeek Pro')]));self.assertIn('Broke the parser',asked[0][1])
+
+    def test_a_clash_with_another_agent_goes_to_claude(self):
+        self.cli('set','agents_per_project',2)
+        self.run_with([self.replacement(0,1)],[(True,'')],['APPROVE'])
+        self.assertEqual(self.job()['status'],'awaiting');self.cli('task','p','Fix y');self.db.execute('delete from edit_log')
+        asked,edits,log=self.run_with([self.replacement(0,5),self.replacement(0,7)],[(True,'')],['APPROVE'],['x = 0\ny = 1\n'])
+        self.assertEqual((len(asked),len(edits),log),(1,1,[(1,'Claude')]))      # DeepSeek Pro never gets to try
+        self.assertIn("clashes with another agent's change",self.cli('show',self.job()['id']))
+
+    def test_a_correction_that_undoes_the_edit_moves_up(self):
+        asked,edits,log=self.run_with([self.replacement(0,1),self.replacement(1,0),self.replacement(0,2)],[(False,'x'),(True,'')],['APPROVE'])
+        self.assertEqual((edits,log[-1],self.job()['status']),([],(3,'DeepSeek Pro'),'awaiting'))
+
+    def test_a_late_revision_goes_back_to_its_editor_once(self):
+        def late(*end):
+            self.db.execute('update jobs set updated=updated-7200')
+            with patch.object(models,'review',return_value=dict(verdict='REVISE',reasons='Handle negatives. '+'y'*400+' End.')):self.tick()
+            self.assertEqual((self.job()['status'],self.task()['status']),end or ('rejected','queued'))
+        away=lambda *a:(_ for _ in ()).throw(models.Unavailable('limit'))
+        def run(replies):
+            self.cli('intelligence','p','--source','app.py','--implement');asked=[]
+            def generate(kind,model,key,prompt):asked.append((model,prompt));return 'ok',replies.pop(0),100
+            with patch.object(intelligence,'generate',generate),patch.object(pipeline,'test',return_value=(True,'')),patch.object(models,'review',side_effect=away),patch.object(models,'edit') as claude:self.tick()
+            claude.assert_not_called();self.assertEqual(self.job()['status'],'unreviewed');return asked
+        self.assertEqual([m for m,_ in run([self.replacement(0,1)])],['deepseek-flash']);late()
+        asked=run([self.replacement(1,2)]);self.assertEqual([m for m,_ in asked],['deepseek-flash'])
+        self.assertIn('End.',asked[0][1]);self.assertIn('turned down',asked[0][1]);late()
+        self.assertEqual([m for m,_ in run([self.replacement(2,3)])],['deepseek-v4-pro'])      # one correction was enough
+        late('held','held')      # three edits are the limit, also across late reviews
+
+    def test_a_late_revision_after_two_edits_leaves_one(self):
+        self.run_with([self.replacement(0,1),self.replacement(1,2)],[(False,'x'),(True,'')],['APPROVE'])
+        self.db.execute("update jobs set status='rejected',note='Handle negatives'");self.db.execute("update tasks set status='queued',next_at=0");self.db.execute('update carry set ready=2')
+        asked,edits,_=self.run_with([self.replacement(2,3)]+['bad']*3,[(True,'')]*3,['REVISE'],['x = 7\n']*2)
+        self.assertEqual(([m for m,_ in asked],edits,self.job()['status']),(['deepseek-v4-pro'],[],'held'))
+
+    def test_a_persons_request_goes_to_claude_even_without_the_patch(self):
+        for patch_left in (True,False):
+            self.setUp();self.run_with([self.replacement(0,1)],[(True,'')],['APPROVE'])
+            self.db.execute("update jobs set status='rejected',note=?",(pipeline.REDO['rejected']+'Private wish',));self.db.execute("update tasks set status='queued',next_at=0")
+            self.db.execute('update carry set ready=2' if patch_left else 'delete from carry')
+            asked,edits,log=self.run_with([],[(True,'')],['APPROVE'],['x = 3\n'])
+            self.assertEqual((asked,len(edits),log),([],1,[(1,'Claude')]));self.assertIn('Private wish',edits[0])
+
+    def test_other_peoples_pr_titles_never_reach_deepseek(self):
+        self.cli('intelligence','p','--source','app.py','--implement');asked=[]
+        def generate(kind,model,key,prompt):asked.append(prompt);return 'ok','{"escalate":true}',100
+        p=self.db.execute('select * from projects').fetchone();studio.seed(self.db,p);base=pipeline.text(self.repo_path,'rev-parse','HEAD')
+        with patch.object(intelligence,'generate',generate),patch.object(pipeline,'test',return_value=(True,'')),patch.object(models,'edit',return_value=dict(status='skip',title='',summary='No')) as claude:
+            pipeline.run_task(self.db,p,self.task(),base,None,['Secret merger plan'],'',lambda s:None)
+        self.assertTrue(asked);self.assertNotIn('Secret merger',str(asked));self.assertIn('Secret merger',claude.call_args.args[-1])
+
+    def test_a_clash_saved_while_deepseek_was_writing_goes_to_claude(self):
+        real=intelligence.implement
+        def slow(db,name,repo,advice):
+            got=real(db,name,repo,advice);p=db.execute('select * from projects').fetchone()
+            db.execute("insert into tasks(id,project,source,ref,title,body,created) values(900,'p','you','z','Other','',0)")
+            db.execute("insert into jobs(task,project,key,github,base,branch,status,created,updated) values(900,'p',?,'','b','x','awaiting',0,0)",(p['key'],))
+            db.execute("insert into carry values(900,?,0)",(b'diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-x = 0\n+x = 9\n',));return got
+        with patch.object(intelligence,'implement',slow):
+            self.cli('intelligence','p','--source','app.py','--implement')
+            with patch.object(intelligence,'generate',return_value=('ok',self.replacement(0,5),1)),patch.object(pipeline,'test',return_value=(True,'')),patch.object(models,'edit',return_value=dict(status='skip',title='',summary='No')) as claude:self.tick()
+        self.assertEqual(claude.call_count,1,self.job()["note"])
+
+    def test_a_clashing_late_correction_keeps_the_reviewed_change(self):
+        self.run_with([self.replacement(0,1)],[(True,'')],['APPROVE']);first=self.job()
+        self.db.execute("update jobs set status='rejected',note='Handle negatives'");self.db.execute("update tasks set status='queued',next_at=0");self.db.execute('update carry set ready=2')
+        self.cli('intelligence','p','--source','app.py','--implement');seen=[]
+        def edit(db,job,repo,prompt):seen.append((repo/'app.py').read_text());return dict(status='skip',title='',summary='No')
+        with patch.object(intelligence,'generate',return_value=('ok',self.replacement(1,2),1)),patch.object(pipeline,'test',return_value=(True,'')),patch.object(models,'edit',edit), \
+             patch.object(pipeline,'fitting',side_effect=[{7},set()]):self.tick()
+        self.assertEqual(seen,['x = 1\n'])
+
+    def test_routing(self):
+        def level(title,body='',source='you',failures=0):return route.difficulty(dict(title=title,body=body,source=source),failures)
+        self.assertEqual([level('Fix typo'),level('Add it','x'*900),level('Redesign storage'),level('Fix typo',failures=1),level('Fix typo',failures=9)],[0,1,2,1,2])
+        self.assertEqual([level(l+' / cycle 3',source='studio') for l,_ in studio.LENSES],[0,0,2,0,0,1,0,2,1,2])
+        self.db.execute('delete from edit_log')
+        picked=[route.choose(self.db,i,0) for i in range(100)]
+        self.assertEqual([picked.count(e) for e in route.LADDER],[50,10,40])
+        self.assertEqual({route.choose(self.db,i,2) for i in range(100,120)},{'Claude'})      # quality first: complex work never goes down
+        self.cli('set','share_flash',0);self.cli('set','share_pro',0);self.assertEqual(route.choose(self.db,200,0),'Claude')
+        for bad in ('-1','101'):
+            with self.assertRaises(SystemExit):self.cli('set','share_flash',bad)
+        self.assertIn('target 100%',self.cli('status'))
+
+    def test_listed_folder_and_large_file(self):
+        big='\n'.join('filler_%d = 1'%i for i in range(4000))+'\ndef parse_colour(): pass\n'
+        self.commit(self.repo_path,{'src/big.py':big.encode(),'src/other.py':b'a = 1\n','private/no.py':b'n = 1\n','src/.env.py':b'z = 1\n','tests/test_big.py':b'import big\n'})
+        got=intelligence.excerpts(self.repo_path,['src/','tests/'],'Fix parse_colour')
+        self.assertEqual(list(got),['src/big.py','tests/test_big.py','src/other.py'])
+        start,part=got['src/big.py'];self.assertIn('parse_colour',part);self.assertLessEqual(len(part),intelligence.ROOM_PER_FILE)
+        self.assertEqual(big.splitlines()[start-1],part.splitlines()[0])
+        self.commit(self.repo_path,{'was_file.py/private.py':b'n = 1\n'})
+        self.assertEqual(intelligence.excerpts(self.repo_path,['was_file.py','src/other.py'],'x').keys(),{'src/other.py'})
+        with self.assertRaises(SystemExit):self.cli('intelligence','p','--source','../')
+        with self.assertRaises(SystemExit):self.cli('intelligence','p','--source','.git/')
+
+    def test_several_edits_in_one_file(self):
+        (self.repo_path/'app.py').write_text('a = 1\nb = 2\n')
+        def run(*edits):return intelligence.implement(self.db,'p',self.repo_path,dict(draft=json.dumps(dict(title='T',summary='S',edits=[dict(path='app.py',old=o,new=n) for o,n in edits])),_scope=(self.config['generation'],{'app.py':[1,'a = 1\nb = 2\n']})))[0]
+        self.assertIsNone(run(('a = 1','a = 3'),('missing','x')));self.assertEqual((self.repo_path/'app.py').read_text(),'a = 1\nb = 2\n')
+        self.assertIsNone(run(('a = 1\nb','c'),('b = 2','d')))
+        (self.repo_path/'app.py').write_text('a = 1\nb = 2\nunseen\na = 1\n')      # the second a = 1 was not shown
+        self.assertIsNone(run(('a = 1\nb = 2','c = 3'),('a = 1','stolen')));self.assertIn('unseen\na = 1',(self.repo_path/'app.py').read_text())
+        (self.repo_path/'app.py').write_text('a = 1\nb = 2\n')
+        (self.repo_path/'app.py').write_text('a\na\na\n')      # line 1 was not shown, and the match overlaps itself
+        one=json.dumps(dict(title='T',summary='S',edits=[dict(path='app.py',old='a\na\n',new='b\n')]))
+        self.assertIsNone(intelligence.implement(self.db,'p',self.repo_path,dict(draft=one,_scope=(self.config['generation'],{'app.py':[2,'a\na\n']})))[0])
+        (self.repo_path/'app.py').write_text('a = 1\nb = 2\n')
+        self.assertTrue(run(('a = 1','a = 3'),('b = 2','b = 4')));self.assertEqual((self.repo_path/'app.py').read_text(),'a = 3\nb = 4\n')
+
     def test_deepseek_cannot_override_hold(self):
         self.direct_job([self.replacement(0,42)],verdict='HOLD')
         self.assertEqual(self.job()['status'],'held')
@@ -286,8 +456,8 @@ class Intelligence(t.Case):
              patch.object(pipeline,'test',return_value=(True,'')), \
              patch.object(models,'edit',return_value=dict(status='skip',title='none',summary='none')) as claude:
             self.tick()
-        claude.assert_called_once()
-        self.assertIn('Claude malformed implementation',self.cli('show',self.job()['id']))
+        self.assertEqual(claude.call_count,1,self.job()["note"])
+        self.assertIn('Claude DeepSeek Pro: malformed implementation',self.cli('show',self.job()['id']))
 
     def respond(self, host, path, headers, data):
         self.calls.append((host,data))

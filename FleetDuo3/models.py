@@ -95,11 +95,13 @@ def review(db, job, original, io, prompt):
     wipe(io); io.mkdir()               # never reuse a folder the sandbox could have planted links in
     (io/'schema.json').write_text(json.dumps(REVIEW))
     def go(usage):
+        said = ''
         code, out, err = sandbox(codex_argv(exe, model, store.get(db, 'codex_effort')), original, writable=False, net=True, timeout=1200,
             stdin=prompt.encode(), rw=[(store.CODEX_CFG, '/cfg'), (io, '/io')], ro=ro, env={'CODEX_HOME': '/cfg'})
         for line in out.decode(errors='replace').splitlines():
             try: ev = json.loads(line)
             except ValueError: continue
+            if isinstance(ev, dict) and ev.get('type') == 'error': said = str(ev.get('message') or '')      # stderr only has warnings
             if isinstance(ev, dict) and ev.get('type') == 'turn.completed':
                 u = ev.get('usage') or {}
                 # Preserve raw turn records. Totals below assume per-turn deltas.
@@ -107,7 +109,7 @@ def review(db, job, original, io, prompt):
                 db.execute('insert into events(inv,payload) values(?,?)',(inv,json.dumps(u)))
                 for name,amount in [('input',(u.get('input_tokens') or 0)-(u.get('cached_input_tokens') or 0)),('cached',u.get('cached_input_tokens')),('output',u.get('output_tokens'))]:
                     if amount is not None:usage[name]=usage.get(name,0)+amount
-        if code: raise Unavailable('Codex failed: ' + (err or out).decode(errors='replace')[-400:])
+        if code: raise Unavailable('Codex failed: ' + (said or (err or out).decode(errors='replace'))[-400:])
         try: answer = json.loads(_plain_file(io/'answer.json'))
         except (OSError, ValueError): raise Failed('Codex returned no structured answer')
         return _fields(answer, REVIEW)

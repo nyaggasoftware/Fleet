@@ -109,7 +109,7 @@ def board(db,a):
         for r in rows:
             state=r['status'] or 'idle'
             step=(r['phase'] or 'starting') if state=='running' else state
-            pct={'starting':2,'baseline':8,'update':15,'Claude':25,'tests':55,'Codex':75,'revision':82,'retest':88,'unreviewed':90,'recheck':94,'awaiting':100,'exported':100,'published':100,'merged':100}.get(step)
+            pct={'starting':2,'baseline':8,'update':15,'DeepSeek Flash':25,'DeepSeek Pro':25,'Claude':25,'tests':55,'Codex':75,'revision':82,'retest':88,'unreviewed':90,'recheck':94,'awaiting':100,'exported':100,'published':100,'merged':100}.get(step)
             bar='-' if pct is None else ('#'*(pct//10)).ljust(10,'.')+f' {pct:3}%'
             lines.append(f"{r['name'][:18]:19} {'on' if r['enabled'] else 'off':6} {r['id'] or '-':6} {step:14} {bar:16} {r['title'] or ''}")
         return top,lines,rows
