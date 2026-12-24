@@ -442,7 +442,7 @@ class Intelligence(t.Case):
 
     def test_routing(self):
         def level(title,body='',source='you',failures=0):return route.difficulty(dict(title=title,body=body,source=source),failures)
-        self.assertEqual([level('Fix typo'),level('Add it','x'*900),level('Redesign storage'),level('Fix typo',failures=1),level('Fix typo',failures=9)],[0,1,2,1,2])
+        self.assertEqual([level('Fix typo'),level('Add it','x'*1600),level('Redesign storage'),level('Fix typo',failures=1),level('Fix typo',failures=9)],[0,1,2,1,2])
         self.assertEqual([level(l+' / cycle 3',source='studio') for l,_ in studio.LENSES],[0,0,2,0,0,1,0,2,1,2,2])
         self.db.execute('delete from edit_log')
         picked=[route.choose(self.db,i,0) for i in range(100)]
@@ -454,7 +454,7 @@ class Intelligence(t.Case):
         self.assertIn('target 100%',self.cli('status'))
 
     def test_listed_folder_and_large_file(self):
-        big='\n'.join('filler_%d = 1'%i for i in range(4000))+'\ndef parse_colour(): pass\n'
+        big='\n'.join('filler_%d = 1'%i for i in range(9000))+'\ndef parse_colour(): pass\n'
         self.commit(self.repo_path,{'src/big.py':big.encode(),'src/other.py':b'a = 1\n','private/no.py':b'n = 1\n','src/.env.py':b'z = 1\n','tests/test_big.py':b'import big\n'})
         got=intelligence.excerpts(self.repo_path,['src/','tests/'],'Fix parse_colour')
         self.assertEqual(list(got),['src/big.py','tests/test_big.py','src/other.py'])
@@ -467,7 +467,7 @@ class Intelligence(t.Case):
 
     def test_several_edits_in_one_file(self):
         (self.repo_path/'app.py').write_text('a = 1\nb = 2\n')
-        def run(*edits):return intelligence.implement(self.db,'p',self.repo_path,dict(draft=json.dumps(dict(title='T',summary='S',edits=[dict(path='app.py',old=o,new=n) for o,n in edits])),_scope=(self.config['generation'],{'app.py':[1,'a = 1\nb = 2\n']})))[0]
+        def run(*edits):return intelligence.implement(self.db,'p',self.repo_path,dict(draft=json.dumps(dict(title='T',summary='S',edits=[dict(path='app.py',old=o,new=n) for o,n in edits])),_scope=(self.config['generation'],{'app.py':[1,'a = 1\nb = 2\n']},[])))[0]
         self.assertIsNone(run(('a = 1','a = 3'),('missing','x')));self.assertEqual((self.repo_path/'app.py').read_text(),'a = 1\nb = 2\n')
         self.assertIsNone(run(('a = 1\nb','c'),('b = 2','d')))
         (self.repo_path/'app.py').write_text('a = 1\nb = 2\nunseen\na = 1\n')      # the second a = 1 was not shown
@@ -475,9 +475,21 @@ class Intelligence(t.Case):
         (self.repo_path/'app.py').write_text('a = 1\nb = 2\n')
         (self.repo_path/'app.py').write_text('a\na\na\n')      # line 1 was not shown, and the match overlaps itself
         one=json.dumps(dict(title='T',summary='S',edits=[dict(path='app.py',old='a\na\n',new='b\n')]))
-        self.assertIsNone(intelligence.implement(self.db,'p',self.repo_path,dict(draft=one,_scope=(self.config['generation'],{'app.py':[2,'a\na\n']})))[0])
+        self.assertIsNone(intelligence.implement(self.db,'p',self.repo_path,dict(draft=one,_scope=(self.config['generation'],{'app.py':[2,'a\na\n']},[])))[0])
         (self.repo_path/'app.py').write_text('a = 1\nb = 2\n')
         self.assertTrue(run(('a = 1','a = 3'),('b = 2','b = 4')));self.assertEqual((self.repo_path/'app.py').read_text(),'a = 3\nb = 4\n')
+
+    def test_new_files_only_inside_listed_folders(self):
+        self.commit(self.repo_path,{'src/a.py':b'a = 1\n','src/hidden.py':b'h = 1\n','private/no.py':b'n = 1\n'})
+        (self.repo_path/'src/out').symlink_to(self.repo_path/'private')
+        def run(*edits):return intelligence.implement(self.db,'p',self.repo_path,dict(draft=json.dumps(dict(title='T',summary='S',edits=[dict(path=p,old=o,new=n) for p,o,n in edits])),_scope=(self.config['generation'],{'src/a.py':[1,'a = 1\n']},['src/'])))
+        for bad in ('private/new.py','src/../private/new.py','src/out/new.py','src/hidden.py','src/none/new.py','src/.new.py','src/new.sh','new.py','/tmp/new.py','src/'):
+            self.assertIsNone(run(('src/a.py','a = 1','a = 2'),(bad,'','n = 2\n'))[0],bad)
+        self.assertIsNone(run(('src/new.py','','n = 1\n'),('src/new.py','','n = 2\n'))[0]);self.assertIsNone(run(('src/new.py','',' '))[0])
+        self.assertIsNone(run(('src/new.py','','password = "abcdefghijklmnop"\n'))[0])
+        self.assertEqual(((self.repo_path/'src/a.py').read_text(),(self.repo_path/'src/new.py').exists(),(self.repo_path/'private/new.py').exists()),('a = 1\n',False,False))
+        self.assertTrue(run(('src/a.py','a = 1','a = 2'),('src/new.py','','n = 1\n'))[0])
+        self.assertEqual(((self.repo_path/'src/a.py').read_text(),(self.repo_path/'src/new.py').read_text()),('a = 2\n','n = 1\n'))
 
     def test_deepseek_cannot_override_hold(self):
         self.direct_job([self.replacement(0,42)],verdict='HOLD')
@@ -486,7 +498,7 @@ class Intelligence(t.Case):
     def test_no_partial_or_escaped_edits(self):
         data=json.loads(self.replacement(0,1))
         data['edits'].append(dict(path='../outside.py',old='a',new='b'))
-        advice=dict(draft=json.dumps(data),_scope=(self.config['generation'],{'app.py':[1,'x = 0'],'other.py':[1,'a']}))
+        advice=dict(draft=json.dumps(data),_scope=(self.config['generation'],{'app.py':[1,'x = 0'],'other.py':[1,'a']},[]))
         self.assertIsNone(intelligence.implement(self.db,'p',self.repo_path,advice)[0])
         self.assertEqual((self.repo_path/'app.py').read_text(),'x = 0\n')
 

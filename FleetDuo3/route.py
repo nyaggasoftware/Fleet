@@ -12,7 +12,7 @@ def difficulty(task, failures=0):
     if task['source'] == 'studio': level = LENS.get(task['title'].split(' / cycle ')[0], 0)
     else:
         said = task['title'] + '\n' + task['body']
-        level = 2 if HARD.search(said) or len(said) > 2400 else 1 if len(said) > 800 else 0
+        level = 2 if HARD.search(said) or len(said) > 5000 else 1 if len(said) > 1500 else 0
     return min(2, level + failures)
 
 def shares(db):
