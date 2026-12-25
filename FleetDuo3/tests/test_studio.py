@@ -431,6 +431,23 @@ class Intelligence(t.Case):
             with patch.object(intelligence,'generate',return_value=('ok',self.replacement(0,5),1)),patch.object(pipeline,'test',return_value=(True,'')),patch.object(models,'edit',return_value=dict(status='skip',title='',summary='No')) as claude:self.tick()
         self.assertEqual(claude.call_count,1,self.job()["note"])
 
+    def test_a_retry_corrects_what_the_failed_job_left(self):
+        for last,verdicts,told in ((False,[],'The tests failed.'),(True,['REVISE'],'Handle negatives')):
+            with self.subTest(told):
+                self.setUp()
+                self.run_with([self.replacement(0,1),self.replacement(1,2),self.replacement(2,3)],[(False,'secret log line')]*2+[(last,'secret log line')],verdicts)
+                self.assertEqual(self.job()['status'],'held');pipeline.tidy(self.db)
+                self.cli('retry',str(self.task()['id']))
+                asked,edits,_=self.run_with([self.replacement(3,4)],[(True,'')],['APPROVE'],['x = 4\n'])
+                sent=str(asked)+str(edits);self.assertIn(told,sent);self.assertNotIn('secret log line',str(asked))
+                self.assertEqual((self.job()['status'],self.db.execute('select count(*) from jobs').fetchone()[0]),('awaiting',2))
+                self.assertIn(b'+x = 4',(store.JOBS/str(self.job()['id'])/'change.patch').read_bytes())
+                self.tearDown()
+
+    def test_work_held_for_a_person_is_not_kept(self):
+        self.run_with([self.replacement(0,1)],[(True,'')],['HOLD']);pipeline.tidy(self.db)
+        self.assertEqual((self.job()['status'],self.db.execute('select count(*) from carry').fetchone()[0]),('held',0))
+
     def test_a_clashing_late_correction_keeps_the_reviewed_change(self):
         self.run_with([self.replacement(0,1)],[(True,'')],['APPROVE']);first=self.job()
         self.db.execute("update jobs set status='rejected',note='Handle negatives'");self.db.execute("update tasks set status='queued',next_at=0");self.db.execute('update carry set ready=2')

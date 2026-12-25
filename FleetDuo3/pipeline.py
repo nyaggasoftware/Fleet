@@ -116,6 +116,10 @@ def keep(db, task, repo, d, base, sha, branch):
     db.execute('insert or replace into carry values(?,?,0)', (task, (d/'change.patch').read_bytes()))
     git('/', 'clone', '-q', '--bare', '--no-local', '--single-branch', '--branch', branch, str(repo), str(d/'pub.git'))
 
+def keep_failed(db, task, repo, base, sha):
+    """What the last attempt left, so that a retry corrects it instead of starting over."""
+    db.execute('insert or replace into carry values(?,?,2)', (task, patch(repo, base, sha)))
+
 def carry_on(db, j):
     """The base moved, not the idea: the next job starts from this tested patch instead of a new edit."""
     db.execute('update carry set ready=1 where task=?', (j['task'],))
@@ -183,7 +187,7 @@ def work(db, project, task, job, jid, repo_api, titles=()):
         if not ok: return dict(status='baseline_failed', note='Tests already fail on this commit. No model was called.', tests=tail)
     git('/', 'clone', '-q', '--no-local', str(repo), str(original))
     author = repo_api.author if repo_api else ('FleetDuo', 'fleetduo@localhost')
-    history = db.execute("select base,status,note from jobs where task=? and id<>? and status in ('held','rejected') order by id desc limit 3",
+    history = db.execute("select base,status,note,review,tests from jobs where task=? and id<>? and status in ('held','rejected') order by id desc limit 3",
                          (task['id'], jid)).fetchall()
     others = [printable(r[0], 200) for r in db.execute(f"""select coalesce(nullif(j.title,''),t.title) from jobs j join tasks t on t.id=j.task
         where j.key=? and j.id<>? and j.status in {store.LIVE + ('published',)}""", (project['key'], jid))]
@@ -196,9 +200,13 @@ def work(db, project, task, job, jid, repo_api, titles=()):
         checkpoint(db)
         studio.phase(db,jid,'revision' if attempt > 1 else 'update')
         said = carried(db, task, repo) if attempt == 1 else None
-        if said and said['status'] == 'revise': said, late, feedback, history = None, True, history[0]['note'], history[1:]
+        if said and said['status'] == 'revise':
+            before, history = history[0], history[1:]
+            again = before['status'] == 'held'      # you asked for a retry, which is worth two more edits
+            said, late, feedback = None, True, before['note']
+            if again: feedback = 'A reviewer asked for changes:\n' + before['review'] if before['review'] else 'The tests failed:\n' + before['tests']      # DeepSeek's copy is filtered by these words
         if attempt == 1 and late:      # three edits in all, also when Codex answered late
-            most = max(1, min(2, 3 - sum(e in route.LADDER for e in written(db, task)))); last = attempt == most
+            most = 2 if again else max(1, min(2, 3 - sum(e in route.LADDER for e in written(db, task)))); last = attempt == most
         reused, advice, reason = said, {}, ''
         if said: editor = 'carried patch'
         else:
@@ -252,7 +260,9 @@ def work(db, project, task, job, jid, repo_api, titles=()):
         ok, tail = test(db, project, repo, sha)
         done = dict(sha=sha, title=title, summary=summary, tests=tail)
         if not ok:
-            if last: return dict(done, status='held', note=f'Tests still fail after {attempt} attempts')
+            if last:
+                keep_failed(db, task['id'], repo, base, sha)
+                return dict(done, status='held', note=f'Tests still fail after {attempt} attempts')
             feedback = 'The tests failed:\n' + tail
             continue
         checkpoint(db)
@@ -266,6 +276,7 @@ def work(db, project, task, job, jid, repo_api, titles=()):
             keep(db, task['id'], repo, d, base, sha, branch)
             return dict(done, status='awaiting', note='Passed.')
         if verdict['verdict'] == 'HOLD' or last:
+            if verdict['verdict'] != 'HOLD': keep_failed(db, task['id'], repo, base, sha)
             return dict(done, status='held', note=done['review'][:300])
         feedback = 'A reviewer asked for changes:\n' + printable(verdict['reasons'], 3000)
 
@@ -358,7 +369,7 @@ def recover(db):
 
 def tidy(db):
     """Keep files only for jobs that still need them, and there only the patch and the publishable commit."""
-    db.execute(f"""delete from carry where task not in (select id from tasks where status in ('queued','running'))
+    db.execute(f"""delete from carry where task not in (select id from tasks where status in ('queued','running') or status='held' and ready=2)
         and task not in (select task from jobs where status in {store.LIVE + ('published',)})""")
     dirs = list(store.JOBS.iterdir())      # listed first: a job starting right now is then either absent here or known below
     keep = {str(r['id']): r['status'] for r in db.execute(f"select id,status from jobs where status in {store.LIVE}")}
