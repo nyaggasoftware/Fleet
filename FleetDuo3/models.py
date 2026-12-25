@@ -36,9 +36,9 @@ def _fields(answer, schema):
             raise Failed(f'Model answer has a bad "{k}" field')
     return answer
 
-def claude_argv(exe, model, effort, usd):
-    tools = 'Read,Glob,Grep,Edit,Write'           # no shell: test output is fed back by the pipeline instead
-    return [*exe, '-p', '--output-format', 'json', '--json-schema', json.dumps(EDIT), '--model', model, '--effort', effort, *(['--max-budget-usd', str(usd)] if usd else []),
+def claude_argv(exe, model, effort, usd, schema=EDIT):
+    tools = 'Read,Glob,Grep,Edit,Write' if schema is EDIT else 'Read,Glob,Grep'           # no shell: test output is fed back by the pipeline instead
+    return [*exe, '-p', '--output-format', 'json', '--json-schema', json.dumps(schema), '--model', model, '--effort', effort, *(['--max-budget-usd', str(usd)] if usd else []),
             '--restricted', '--strict-mcp-config', '--disable-slash-commands', '--no-session-persistence',
             '--permission-mode', 'dontAsk', '--tools', tools, '--allowedTools', tools,
             '--disallowedTools', 'Read(//cfg/**),Edit(//cfg/**),Write(//cfg/**),Read(//proc/**)']
@@ -58,17 +58,23 @@ def gateway_key():
     if not key or not all('!' <= c <= '~' for c in key): raise Failed(f'{f} must hold one key and nothing else')
     return key
 
-def edit(db, job, repo, prompt):
+def edit(db, job, repo, prompt): return _claude(db, job, repo, prompt, EDIT)
+
+def backup_review(db, job, original, prompt):
+    """The review Codex could not do. A new session that sees the base commit read-only, like Codex."""
+    return _claude(db, job, original, prompt + '\nLook hard for security holes too: injection, leaked credentials, missing permission checks, unsafe file or network access.', REVIEW)
+
+def _claude(db, job, repo, prompt, schema):
     exe, ro = tool('claude')
     model = store.get(db, 'claude_model')
-    argv, env = claude_argv(exe, model, store.get(db, 'claude_effort'), store.get(db, 'max_usd_call')), {}
+    argv, env = claude_argv(exe, model, store.get(db, 'claude_effort'), store.get(db, 'max_usd_call'), schema), {}
     if url := store.get(db, 'claude_base_url'):
         gateway_key()
         env = {'ANTHROPIC_BASE_URL': gateway(url)}
         # Read inside the sandbox: a key in bwrap's arguments would show in ps.
         argv = ['/bin/sh', '-c', 'k=$(cat /cfg/gateway-key) && [ -n "$k" ] || exit 1; ANTHROPIC_AUTH_TOKEN="$k" exec "$@"', 'sh', *argv]
     def go(usage):
-        code, out, err = sandbox(argv, repo, writable=True, net=True, timeout=1800,
+        code, out, err = sandbox(argv, repo, writable=schema is EDIT, net=True, timeout=1800,
             stdin=prompt.encode(), rw=[(store.CLAUDE_CFG, '/cfg')], ro=[*ro, (repo/'.git', '/work/.git')],
             env={'CLAUDE_CONFIG_DIR': '/cfg', 'DISABLE_AUTOUPDATER': '1', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC': '1', **env})
         try: obj = json.loads(out)
@@ -78,7 +84,7 @@ def edit(db, job, repo, prompt):
         usage.update(input=(u.get('input_tokens') or 0) + (u.get('cache_creation_input_tokens') or 0),
                      cached=u.get('cache_read_input_tokens'), output=u.get('output_tokens'), usd=obj.get('total_cost_usd'))
         if code or obj.get('is_error'): raise Failed('Claude failed: ' + str(obj.get('result') or obj.get('subtype'))[-400:])
-        return _fields(obj.get('structured_output'), EDIT)
+        return _fields(obj.get('structured_output'), schema)
     return _call(db, job, 'claude', model, go)
 
 # Codex's plain read-only mode can still read its own login. This profile replaces it and denies /cfg to every command.

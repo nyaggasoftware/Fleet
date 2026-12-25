@@ -167,8 +167,10 @@ def approve(db, a):
         t = db.execute('select * from tasks where id=?', (j['task'],)).fetchone()
         refs = f"\n\nRefs #{t['ref']}" if t and t['source'] == 'issue' else ''
         auto = getattr(a, 'auto', False)
-        url = api.open_pr(j['branch'], j['title'], f"{j['summary']}{refs}\n\n**Automated by FleetDuo.** Codex reviewed this change. "
-            f"The project's test command passed on a clean checkout of {j['sha'][:12]}, based on {j['base'][:12]}. {'Published automatically after that review.' if auto else 'A person approved publication.'}\n\n**Codex review:** {j['review']}", draft=not auto)
+        last = db.execute('select provider from calls where job=? and ok=1 order by id desc limit 1', (j['id'],)).fetchone()      # an approval is always the last call
+        reviewer = 'Claude' if last and last['provider'] == 'claude' else 'Codex'
+        url = api.open_pr(j['branch'], j['title'], f"{j['summary']}{refs}\n\n**Automated by FleetDuo.** {reviewer} reviewed this change. "
+            f"The project's test command passed on a clean checkout of {j['sha'][:12]}, based on {j['base'][:12]}. {'Published automatically after that review.' if auto else 'A person approved publication.'}\n\n**{reviewer} review:** {j['review']}", draft=not auto)
         terminal(db,j,'published','done',pr=url,note='PR opened')
         wipe(store.JOBS/str(j['id']))
         print(url)
@@ -241,9 +243,19 @@ def autopilot(db, say=print):
         except (RuntimeError, OSError) as e: say(f"{j['project']} job {j['id']}: {printable(str(e), 300)}")
 
 def advance(db):
-    started = pipeline.tick(db)
+    started = pipeline.tick(db, between=lambda: autopilot(db))
     autopilot(db)
     return started
+
+def idle(db, seconds):
+    """Waits that long, or until a job ends or more work is ready."""
+    before = pipeline.load(db)
+    until = time.monotonic() + seconds
+    while time.monotonic() < until:
+        time.sleep(min(5, max(0, until - time.monotonic())))
+        now = pipeline.load(db)
+        if pipeline.room(before, now): return
+        before = now
 
 def loop_forever(db, a):
     with store.Lock('loop.lock'):
@@ -252,7 +264,7 @@ def loop_forever(db, a):
             try: started = advance(db)
             except (RuntimeError, OSError, sqlite3.Error) as e: print(printable(str(e), 300))
             sys.stdout.flush()
-            time.sleep(5 if started else 300)       # idle passes still poll GitHub, which has an hourly limit
+            idle(db, 5 if started else 300)       # idle passes still poll GitHub, which has an hourly limit
 
 def usage(db, a):
     print(f"{'job':>4} {'result':16} {'provider':8}   CLI  input  cached  output   USD est.")
@@ -357,6 +369,7 @@ def setting(db, a):
     if a.key in ('share_flash', 'share_pro'):
         both = dict(share_flash=store.get(db, 'share_flash'), share_pro=store.get(db, 'share_pro')); both[a.key] = int(a.value)
         if min(both.values()) < 0 or sum(both.values()) > 100: fail('share_flash and share_pro are percentages that add up to 100 at most')
+    if a.key == 'backup_review' and a.value not in ('on', 'off'): fail('backup_review is on or off')
     if a.key == 'low_effort' and a.value not in ('on', 'off'): fail('low_effort is on or off')
     if a.key == 'claude_base_url' and a.value: models.gateway(a.value)
     if a.key == 'login':      # only for projects added from now on

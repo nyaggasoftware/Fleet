@@ -28,7 +28,7 @@ if step.get('crash'): sys.exit('quota exceeded')
 for name, body in step.get('files', {}).items():
     p = pathlib.Path('/work', name); p.parent.mkdir(parents=True, exist_ok=True); p.write_bytes(body.encode('latin-1'))
 if who == 'claude':
-    print(json.dumps(dict(structured_output=dict(status=step.get('status', 'changed'), title=step.get('title', 'Fix it'), summary='Because.'),
+    print(json.dumps(dict(structured_output=dict(verdict=step['verdict'], reasons='Claude looked.') if 'verdict' in step else dict(status=step.get('status', 'changed'), title=step.get('title', 'Fix it'), summary='Because.'),
         usage=dict(input_tokens=10, cache_read_input_tokens=5, output_tokens=3), total_cost_usd=0.01)))
 else:
     pathlib.Path('/io/answer.json').write_text(json.dumps(dict(verdict=step['verdict'], reasons=step.get('reasons', 'Fine.'))))
@@ -246,15 +246,27 @@ class Nonstop(Case):
     def test_approved_change_is_committed_locally_and_the_next_task_follows(self):
         r = self.repo(); self.project(r); self.cli('task', 'p', 'Second'); self.script([dict(files={'app.py': 'x = 1\n'}), dict(files={'app.py': 'x = 2\n'})])
         class Done(Exception): pass
-        real, waits = time.sleep, []
-        def sleep(s):
-            if s < 5: return real(s)
+        waits = []
+        def idle(db, s):
             waits.append(s)
             if len(waits) == 3: raise Done
-        with patch.object(fleet.time, 'sleep', sleep), self.assertRaises(Done), contextlib.redirect_stdout(io.StringIO()):
+        with patch.object(fleet, 'idle', idle), self.assertRaises(Done), contextlib.redirect_stdout(io.StringIO()):
             fleet.loop_forever(self.db, None)
         self.assertEqual(self.statuses(), ['merged']*2); self.assertEqual(waits, [5, 5, 300]); self.assertEqual((r/'app.py').read_text(), 'x = 2\n')
         self.assertEqual(gitops.text(r, 'status', '--porcelain'), ''); self.assertEqual(gitops.text(r, 'rev-list', '--count', 'HEAD'), '3')
+    def test_idle_ends_early_when_work_arrives_or_a_job_ends(self):
+        r = self.repo(); self.project(r); self.script([dict(files={'app.py': 'x = 1\n'})]); self.tick()
+        def naps(change):
+            slept = []
+            def sleep(s):
+                slept.append(s)
+                if len(slept) == 2: change()
+                if len(slept) > 20: raise AssertionError('kept sleeping')
+            with patch.object(fleet.time, 'sleep', sleep): fleet.idle(self.db, 300)
+            return len(slept)
+        self.assertEqual(naps(lambda: self.cli('task', 'p', 'Second')), 2)
+        self.assertEqual(naps(lambda: self.db.execute("update jobs set status='merged'")), 2)
+        with patch.object(fleet.time, 'sleep'): fleet.idle(self.db, .05)
     def test_local_edits_are_never_overwritten(self):
         r = self.repo(); self.project(r); self.script([dict(files={'app.py': 'x = 1\n'})]); self.tick(); (r/'app.py').write_text('mine\n')
         fleet.autopilot(self.db, lambda s: None); self.assertEqual(((r/'app.py').read_text(), self.job()['status']), ('mine\n', 'awaiting'))
@@ -281,6 +293,42 @@ class Swarm(Case):
     def passes(self, n):
         for _ in range(n): self.tick(); fleet.autopilot(self.db, lambda s: None)
     def tasks(self): return [r[0] for r in self.db.execute('select status from tasks order by id')]
+    def test_free_agents_get_work_while_a_slow_job_runs(self):
+        r = self.repo(); self.project(r, task='A'); self.cli('task', 'p', 'B'); self.cli('task', 'p', 'C')
+        store.put(self.db, 'jobs_per_tick', 9); store.put(self.db, 'agents_per_project', 2)
+        self.script([dict(by={'A': dict(files={'A.py': '1\n'}, title='A', sleep=9), 'B': dict(files={'B.py': '1\n'}, title='B'), 'C': dict(files={'C.py': '1\n'}, title='C')})])
+        ended = []
+        def free():
+            ended.append(1); self.db.execute("update jobs set status='merged' where status='awaiting'")
+        with patch.object(pipeline, 'REFILL', .2): self.assertEqual(pipeline.tick(self.db, lambda s: None, between=free), 3)
+        a, c = (self.db.execute('select * from jobs where task=(select id from tasks where title=?)', (t,)).fetchone() for t in 'AC')
+        self.assertEqual(self.tasks(), ['proposed']*3); self.assertLess(c['updated'], a['updated']); self.assertGreaterEqual(len(ended), 2)
+    def test_only_so_many_tests_run_at_once(self):
+        import threading
+        store.put(self.db, 'tests_at_once', 2); now, most, guard = [0], [0], threading.Lock()
+        def one():
+            with pipeline.test_turn(store.connect()):
+                with guard: now[0] += 1; most[0] = max(most[0], now[0])
+                time.sleep(.3)
+                with guard: now[0] -= 1
+        all_ = [threading.Thread(target=one) for _ in range(5)]
+        for t in all_: t.start()
+        for t in all_: t.join()
+        self.assertEqual((now, most), ([0], [2]))
+        with self.assertRaises(ValueError), pipeline.test_turn(self.db): raise ValueError
+        for _ in range(3):
+            with pipeline.test_turn(self.db): pass      # a failed test gives its place back
+    def test_job_landed_by_hand_frees_its_agent_while_a_slow_job_runs(self):
+        import threading
+        self.project(self.repo(), task='A'); self.cli('task', 'p', 'B'); self.cli('task', 'p', 'C')
+        store.put(self.db, 'jobs_per_tick', 9); store.put(self.db, 'agents_per_project', 2)
+        self.script([dict(by={'A': dict(files={'A.py': '1\n'}, title='A', sleep=9), 'B': dict(files={'B.py': '1\n'}, title='B'), 'C': dict(files={'C.py': '1\n'}, title='C')})])
+        by_hand = threading.Timer(1.5, lambda: store.connect().execute("update jobs set status='rejected' where status='awaiting'"))
+        def ended():
+            if not by_hand.ident: by_hand.start()
+        with patch.object(pipeline, 'REFILL', .2): self.assertEqual(pipeline.tick(self.db, lambda s: None, between=ended), 3)
+        a, c = (self.db.execute('select * from jobs where task=(select id from tasks where title=?)', (t,)).fetchone() for t in 'AC')
+        self.assertLess(c['updated'], a['updated'])
     def test_agents_work_side_by_side_and_all_land_with_one_edit_each(self):
         r = self.repo(); self.project(r, task='A'); self.cli('task', 'p', 'B'); self.cli('task', 'p', 'C'); self.cli('task', 'p', 'D')
         self.agents(3, {k: {k + '.py': '1\n'} for k in 'ABCD'}); self.tick()
@@ -468,6 +516,10 @@ class GitHub(Case):
         self.issues.append(dict(number=8, title='Next', body='')); self.assertIn('waiting for', self.tick())
         self.prs[0].update(state='closed', merged_at='now'); self.tick()
         self.assertEqual(self.db.execute('select status from jobs where id=?', (j['id'],)).fetchone()[0], 'merged')
+    def test_the_pr_names_whoever_reviewed_it(self):
+        self.tick(); j = self.job()
+        self.db.execute("insert into calls(job,provider,model,started,ok) values(?,'codex','m',0,0),(?,'claude','m',0,1)", (j['id'],)*2)
+        self.cli('approve', j['id'], j['sha'][:12]); self.assertIn('Claude reviewed this change', self.prs[0]['body']); self.assertNotIn('Codex', self.prs[0]['body'])
     def test_crash_after_pr_was_created_does_not_open_a_second(self):
         self.tick(); j = self.job(); real = store.update
         def die(db, table, id_, **kw):

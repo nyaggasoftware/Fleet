@@ -1,5 +1,5 @@
 """Task -> free checks -> edit -> policy -> test -> review -> proposal. Publishing lives in fleet.py."""
-import ctypes, itertools, json, multiprocessing, os, re, secrets, shutil, signal, sqlite3, time
+import contextlib, ctypes, itertools, json, multiprocessing, os, re, secrets, shutil, signal, sqlite3, time
 from pathlib import Path
 import intelligence, models, route, store, studio
 from box import sandbox, wipe, Failed, Limit
@@ -29,6 +29,20 @@ def connect(db, name, github, login=None):
 def checkpoint(db):
     if store.get(db, 'paused'): raise Stopped('Paused')
 
+@contextlib.contextmanager
+def test_turn(db):
+    """Holds one of the tests_at_once places, so many agents can write while few heavy tests run. 0 means no limit."""
+    n = store.get(db, 'tests_at_once')
+    while n:
+        for i in range(n):
+            try: place = store.Lock(f'test-{i}.lock').__enter__()
+            except RuntimeError: continue      # taken
+            try: yield
+            finally: place.__exit__()
+            return
+        time.sleep(1)
+    yield
+
 def test(db, project, repo, sha):
     """Test a fresh checkout of one exact commit. The checkout is thrown away, so tests cannot change what ships."""
     d = repo.parent/('test-' + secrets.token_hex(4))
@@ -37,7 +51,7 @@ def test(db, project, repo, sha):
         git(d, 'checkout', '-q', '--detach', sha)
         mounts = [(h, '/work/' + r if r else h) for h, r in json.loads(project['ro'])]
         try:
-            code, out, err = sandbox(['bash', '-c', project['test']], d, writable=True, ro=mounts, timeout=60*store.get(db, 'test_minutes'))
+            with test_turn(db): code, out, err = sandbox(['bash', '-c', project['test']], d, writable=True, ro=mounts, timeout=60*store.get(db, 'test_minutes'))
         except Limit as e:            # any other fault is this machine's, not the code's
             return False, str(e)
         return code == 0, printable(out[-6000:] + b'\n' + err[-3000:], 6000).strip() + f'\n[exit {code}]'
@@ -80,6 +94,16 @@ Carriage returns are shown as \\x0d. Keep reasons under 120 words.
 {printable(diff)}
 {fence}"""
 
+def reviewed(db, task, jid, original, io, prompt, backup):
+    """Codex's verdict. If Codex cannot run, Claude may stand in, but never for a change it had a hand in."""
+    try: return models.review(db, jid, original, io, prompt)
+    except models.Unavailable as e:
+        by = [x for x in written(db, task) if x != 'carried patch']
+        if store.get(db, 'paused') or not backup or not by or not all(x.startswith('DeepSeek') for x in by): raise
+        try: return models.backup_review(db, jid, original, prompt)
+        except Exception as also:      # whatever broke, the tested change must survive
+            raise models.Unavailable(f'Claude could not stand in: {str(also)[-100:]} {e}')
+
 def label(s, cap):
     """AI text that will reach GitHub: one line, no live @mentions, no credentials."""
     s = ' '.join(printable(s).split())[:cap].replace('@', '@\u200b')
@@ -91,6 +115,10 @@ def keep(db, task, repo, d, base, sha, branch):
     (d/'change.patch').write_bytes(patch(repo, base, sha))
     db.execute('insert or replace into carry values(?,?,0)', (task, (d/'change.patch').read_bytes()))
     git('/', 'clone', '-q', '--bare', '--no-local', '--single-branch', '--branch', branch, str(repo), str(d/'pub.git'))
+
+def keep_failed(db, task, repo, base, sha):
+    """What the last attempt left, so that a retry corrects it instead of starting over."""
+    db.execute('insert or replace into carry values(?,?,2)', (task, patch(repo, base, sha)))
 
 def carry_on(db, j):
     """The base moved, not the idea: the next job starts from this tested patch instead of a new edit."""
@@ -115,7 +143,8 @@ def carried(db, task, repo):
 def most_calls(db, name):
     """What one job may use at most. A daily limit too small for a third attempt means two attempts, not a standstill."""
     limit = store.get(db, 'max_calls_day')
-    return CALLS_AFTER_DEEPSEEK if intelligence.routing(db, name)['implement'] and not 0 < limit < CALLS_AFTER_DEEPSEEK else CALLS_PER_JOB
+    three = CALLS_AFTER_DEEPSEEK + (store.get(db, 'backup_review') == 'on')      # each DeepSeek attempt may then cost two reviews
+    return three if intelligence.routing(db, name)['implement'] and not 0 < limit < three else CALLS_PER_JOB
 
 def written(db, task):
     """Who made each edit of this task so far, oldest first."""
@@ -158,11 +187,12 @@ def work(db, project, task, job, jid, repo_api, titles=()):
         if not ok: return dict(status='baseline_failed', note='Tests already fail on this commit. No model was called.', tests=tail)
     git('/', 'clone', '-q', '--no-local', str(repo), str(original))
     author = repo_api.author if repo_api else ('FleetDuo', 'fleetduo@localhost')
-    history = db.execute("select base,status,note from jobs where task=? and id<>? and status in ('held','rejected') order by id desc limit 3",
+    history = db.execute("select base,status,note,review,tests from jobs where task=? and id<>? and status in ('held','rejected') order by id desc limit 3",
                          (task['id'], jid)).fetchall()
     others = [printable(r[0], 200) for r in db.execute(f"""select coalesce(nullif(j.title,''),t.title) from jobs j join tasks t on t.id=j.task
         where j.key=? and j.id<>? and j.status in {store.LIVE + ('published',)}""", (project['key'], jid))]
     person = any(h['note'].startswith(REDO['rejected']) for h in history)      # someone asked on a PR: Claude answers, even if the patch no longer fits
+    backup = store.get(db, 'backup_review') == 'on'      # fixed for the whole job, like the calls set aside for it
     feedback, editor, attempt, most, late = '', None, 0, 2, False      # late: Codex answered after the job had ended
     while attempt < most:
         attempt += 1
@@ -170,9 +200,13 @@ def work(db, project, task, job, jid, repo_api, titles=()):
         checkpoint(db)
         studio.phase(db,jid,'revision' if attempt > 1 else 'update')
         said = carried(db, task, repo) if attempt == 1 else None
-        if said and said['status'] == 'revise': said, late, feedback, history = None, True, history[0]['note'], history[1:]
+        if said and said['status'] == 'revise':
+            before, history = history[0], history[1:]
+            again = before['status'] == 'held'      # you asked for a retry, which is worth two more edits
+            said, late, feedback = None, True, before['note']
+            if again: feedback = 'A reviewer asked for changes:\n' + before['review'] if before['review'] else 'The tests failed:\n' + before['tests']      # DeepSeek's copy is filtered by these words
         if attempt == 1 and late:      # three edits in all, also when Codex answered late
-            most = max(1, min(2, 3 - sum(e in route.LADDER for e in written(db, task)))); last = attempt == most
+            most = 2 if again else max(1, min(2, 3 - sum(e in route.LADDER for e in written(db, task)))); last = attempt == most
         reused, advice, reason = said, {}, ''
         if said: editor = 'carried patch'
         else:
@@ -188,8 +222,7 @@ def work(db, project, task, job, jid, repo_api, titles=()):
                 advice = intelligence.prepare(db, project, task, repo, jid, direct=True, correction=bool(feedback), others=others,      # PR titles by other people stay with Claude
                    
                     model=store.get(db, 'deepseek_pro_model' if writer == 'DeepSeek Pro' else 'deepseek_flash_model'),
-                    # Raw test output can quote files the owner did not share, so only the fact of a failure leaves.
-                    feedback='The tests failed.' if feedback.startswith('The tests failed:') else feedback,
+                    feedback=feedback,
                     failed=[printable(h['note'], 600) for h in history])
                 checkpoint(db)
                 said, why = intelligence.implement(db, project['name'], repo, advice)
@@ -210,7 +243,7 @@ def work(db, project, task, job, jid, repo_api, titles=()):
         if not said:
             said = models.edit(db, jid, repo, edit_prompt(task, history, feedback, [*others, *(printable(t, 200) for t in titles)], advice))
         title, summary = label(said['title'], 60) or 'Automated change', label(said['summary'], 900)
-        sha = snapshot(repo, base, branch, f'{title}\n\n{summary}\n\nGenerated-by: FleetDuo ({editor}, Codex review)', author)
+        sha = snapshot(repo, base, branch, f'{title}\n\n{summary}\n\nGenerated-by: FleetDuo ({editor})', author)
         if not sha and not last and editor in route.LADDER[:2]:      # its correction only undid the edit
             feedback += '\nThe correction only undid that edit, so the files are back to the original.'
             continue
@@ -227,12 +260,14 @@ def work(db, project, task, job, jid, repo_api, titles=()):
         ok, tail = test(db, project, repo, sha)
         done = dict(sha=sha, title=title, summary=summary, tests=tail)
         if not ok:
-            if last: return dict(done, status='held', note=f'Tests still fail after {attempt} attempts')
+            if last:
+                keep_failed(db, task['id'], repo, base, sha)
+                return dict(done, status='held', note=f'Tests still fail after {attempt} attempts')
             feedback = 'The tests failed:\n' + tail
             continue
         checkpoint(db)
         studio.phase(db,jid,'recheck' if attempt > 1 else 'Codex')
-        try: verdict = models.review(db, jid, original, d/'io', review_prompt(task, diff))
+        try: verdict = reviewed(db, task, jid, original, d/'io', review_prompt(task, diff), backup)
         except models.Unavailable as e:
             keep(db, task['id'], repo, d, base, sha, branch)
             return dict(done, status='unreviewed', note=printable(f'Tested and saved until Codex is back. {e}', 400))
@@ -241,6 +276,7 @@ def work(db, project, task, job, jid, repo_api, titles=()):
             keep(db, task['id'], repo, d, base, sha, branch)
             return dict(done, status='awaiting', note='Passed.')
         if verdict['verdict'] == 'HOLD' or last:
+            if verdict['verdict'] != 'HOLD': keep_failed(db, task['id'], repo, base, sha)
             return dict(done, status='held', note=done['review'][:300])
         feedback = 'A reviewer asked for changes:\n' + printable(verdict['reasons'], 3000)
 
@@ -290,7 +326,7 @@ def late_review(db, project, task, job, base, say):
             git('/', 'init', '-q', str(d/'original'))
             git(d/'original', 'fetch', '-q', '--no-tags', str(d/'pub.git'), base)      # the base alone, never the patch
             git(d/'original', 'checkout', '-q', '--detach', base)
-            verdict = models.review(db, jid, d/'original', d/'io', review_prompt(task, diff))
+            verdict = reviewed(db, task, jid, d/'original', d/'io', review_prompt(task, diff), store.get(db, 'backup_review') == 'on')
             said = label(verdict['reasons'], 1500)
             if sum(e in route.LADDER for e in written(db, task)) >= 3: redo = 'held'      # the same limit as when Codex answers at once
             state = dict(APPROVE='awaiting', REVISE=redo, HOLD='held')[verdict['verdict']]
@@ -333,7 +369,7 @@ def recover(db):
 
 def tidy(db):
     """Keep files only for jobs that still need them, and there only the patch and the publishable commit."""
-    db.execute(f"""delete from carry where task not in (select id from tasks where status in ('queued','running'))
+    db.execute(f"""delete from carry where task not in (select id from tasks where status in ('queued','running') or status='held' and ready=2)
         and task not in (select task from jobs where status in {store.LIVE + ('published',)})""")
     dirs = list(store.JOBS.iterdir())      # listed first: a job starting right now is then either absent here or known below
     keep = {str(r['id']): r['status'] for r in db.execute(f"select id,status from jobs where status in {store.LIVE}")}
@@ -384,8 +420,9 @@ def sync(db, project, api):
 def used(db):
     return db.execute('select count(*) n from calls where started>?', (time.time()-86400,)).fetchone()['n']
 
-def tick(db, say=print):
-    """One pass. No task means no model call. Returns how many jobs it started."""
+def tick(db, say=print, between=None):
+    """One pass. No task means no model call. Returns how many jobs it started.
+    With between, called whenever a job ends, free agents get new work while the others are still busy."""
     started = 0
     with store.Lock('run.lock'):
         store.put(db, 'tick_started', time.time())
@@ -393,7 +430,7 @@ def tick(db, say=print):
         for item in db.execute("select id,sha from jobs where status='publishing'"):
             say(f"Publication incomplete. Reconcile or retry approve {item['id']} {item['sha'][:12]}")
         if store.get(db, 'paused'): say('Paused')
-        else: started = _tick(db, say) or 0
+        else: started = _tick(db, say, between) or 0
         tidy(db)
         store.put(db, 'tick_finished', time.time())
     return started
@@ -404,11 +441,30 @@ def _worker(parent, fn, *job):
     db = store.connect()                            # SQLite connections must not cross a fork
     fn(db, *job)
 
-def _tick(db, say):
-    # shortcut: the pass waits for its slowest job, use a rolling pool if idle slots start to matter
+def load(db):
+    """Agents in use, and tasks ready to start."""
+    return tuple(db.execute(f"""select (select count(*) from jobs where status in {store.LIVE}),
+        (select count(*) from tasks where status='queued' and next_at<=?)""", (time.time(),)).fetchone())
+
+def room(old, new): return new[0] < old[0] or new[1] > old[1]
+
+def _tick(db, say, between=None):
     workers = []
     try:
-        started = _start(db, say, workers)
+        started = _start(db, say, workers) or 0
+        before = load(db)
+        while between and workers:
+            time.sleep(REFILL)
+            alive = [w for w in workers if w.is_alive()]
+            ended, workers[:] = len(alive) < len(workers), alive
+            now = load(db)
+            if not ended and not room(before, now): before = now; continue      # a job landed by hand frees its agent too
+            try:
+                if ended: between(); tidy(db)
+                if not store.get(db, 'paused'): started += _start(db, say, workers) or 0
+                store.put(db, 'tick_finished', time.time())
+            except Exception as e: say(printable(f'{type(e).__name__}: {e}', 300))      # must not stop the jobs still running
+            before = load(db)
         for w in workers: w.join()
         return started
     finally:
@@ -417,11 +473,13 @@ def _tick(db, say):
         for w in workers: w.join()
 
 LOW_EFFORT_AGENTS = 8
+REFILL = 5      # seconds, enough for a new worker to have claimed its task
 
 def _start(db, say, workers):
     if shutil.disk_usage(store.ROOT).free < store.get(db, 'min_free_gb') * 2**30: return say('Too little free disk')
     slots, limit = store.get(db, 'jobs_per_tick'), store.get(db, 'max_calls_day')
     if store.get(db, 'low_effort') == 'on': slots = min(slots, LOW_EFFORT_AGENTS)
+    slots -= len(workers)
     started = 0
     projects = db.execute("""select p.* from projects p order by
         (select max(created) from jobs j where j.project=p.name) nulls first, p.created, p.name""").fetchall()
@@ -437,7 +495,7 @@ def _start(db, say, workers):
         except Exception as e:        # one broken project must not stop the others
             pending.pop(name)
             say(f"{name}: {printable(str(e), 300)}")
-    reserved = 0      # by workers of this pass, whose calls are not in the table yet
+    reserved = sum(most_calls(db, w.name) for w in workers)      # by running workers, whose calls are not all in the table yet
     def broke(name=None): return limit and used(db) + reserved + most_calls(db, name) > limit
     def full():
         if started >= slots or store.get(db, 'paused'): return True
@@ -445,8 +503,8 @@ def _start(db, say, workers):
             say('Daily CLI invocation limit reached')
             return True
     def launch(fn, *job):
-        if slots == 1: return fn(db, *job, say)
-        w = multiprocessing.get_context('fork').Process(target=_worker, args=(os.getpid(), fn, *job, say))
+        if slots == 1 and not workers: return fn(db, *job, say)
+        w = multiprocessing.get_context('fork').Process(target=_worker, args=(os.getpid(), fn, *job, say), name=job[0]['name'])
         w.start(); workers.append(w)
         nonlocal reserved; reserved += most_calls(db, job[0]['name'])
     head = lambda name, p: apis[name].head() if name in apis else text(p['path'], 'rev-parse', 'HEAD')

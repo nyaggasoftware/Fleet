@@ -1,4 +1,4 @@
-"""Which model writes a change. Difficulty decides who may, soft targets decide who does. Codex reviews every one of them."""
+"""Which model writes a change. Difficulty decides who may, soft targets decide who does. Codex reviews every one of them, or Claude for DeepSeek's when backup_review is on."""
 import re
 
 LADDER = ('DeepSeek Flash', 'DeepSeek Pro', 'Claude')      # a failure moves one step to the right
@@ -12,7 +12,7 @@ def difficulty(task, failures=0):
     if task['source'] == 'studio': level = LENS.get(task['title'].split(' / cycle ')[0], 0)
     else:
         said = task['title'] + '\n' + task['body']
-        level = 2 if HARD.search(said) or len(said) > 2400 else 1 if len(said) > 800 else 0
+        level = 2 if HARD.search(said) or len(said) > 5000 else 1 if len(said) > 1500 else 0
     return min(2, level + failures)
 
 def shares(db):

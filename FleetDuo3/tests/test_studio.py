@@ -277,6 +277,56 @@ class Intelligence(t.Case):
         self.assertEqual(log,[(1,'DeepSeek Flash'),(2,'DeepSeek Flash'),(3,'DeepSeek Pro')]);self.assertEqual(self.job()['status'],'awaiting')
         self.assertIn('The tests failed.',asked[1][1]);self.assertNotIn('secret log line',str(asked))
 
+    def without_codex(self, replies, *claude, on='on'):
+        """Codex refuses to run. DeepSeek is simulated, the Claude CLI is the fake one in the real sandbox."""
+        self.cli('intelligence','p','--source','app.py','--implement');self.cli('set','backup_review',on)
+        self.script(list(claude) or [{}],[dict(crash=True,says='Usage limit.')])
+        with patch.object(intelligence,'generate',side_effect=[('ok',r,100) for r in replies]):self.tick()
+        return self.job()['status'],[r['provider'] for r in self.db.execute('select provider from calls order by id')]
+
+    def test_claude_stands_in_for_codex_on_deepseeks_work(self):
+        self.assertEqual(self.without_codex([self.replacement(0,1)],dict(verdict='APPROVE')),('awaiting',['codex','claude']))
+        seen=self.log(t.store.CLAUDE_CFG)[0]['prompt'];self.assertIn('+x = 1',seen);self.assertIn('security holes',seen)
+        self.assertEqual(self.job()['review'],'Claude looked.')
+
+    def test_the_stand_in_is_off_by_default_and_never_reviews_claudes_own_work(self):
+        self.assertEqual(self.without_codex([self.replacement(0,1)],dict(verdict='APPROVE'),on='off'),('unreviewed',['codex']))
+        self.setUp();self.assertEqual(self.without_codex(['{"escalate":true}']*3,dict(files={'app.py':'x = 9\n'}),dict(verdict='APPROVE')),('unreviewed',['claude','codex']))
+
+    def test_the_stand_in_can_ask_for_corrections_within_the_call_limit(self):
+        three=[self.replacement(i,i+1) for i in range(3)]
+        for limit,replies,claude,calls in ((0,three,[],['codex','claude']*3),(5,three[:2],[],['codex','claude']*2),
+                (6,[*three[:2],'{"escalate":true}'],[dict(verdict='REVISE')]*2+[dict(files={'app.py':'x = 9\n'})],['codex','claude']*2+['claude','codex'])):
+            self.setUp();self.cli('set','max_calls_day',limit)
+            status,made=self.without_codex(replies,*(claude or [dict(verdict='REVISE')]))
+            self.assertEqual(made,calls);self.assertIn(status,('held','unreviewed'));self.assertLessEqual(len(made),pipeline.most_calls(self.db,'p'))
+
+    def test_pausing_during_the_review_keeps_the_tested_change(self):
+        def refuse(*_):t.store.put(self.db,'paused',True);raise models.Unavailable('Codex failed: Usage limit.')
+        with patch.object(models,'review',side_effect=refuse),patch.object(models,'backup_review') as backup:
+            self.assertEqual(self.without_codex([self.replacement(0,1)])[0],'unreviewed')
+        backup.assert_not_called()
+
+    def test_a_broken_gateway_key_does_not_lose_the_tested_change(self):
+        for broken in (PermissionError('key'),AttributeError('usage')):
+            self.setUp()
+            with patch.object(models,'backup_review',side_effect=broken):self.assertEqual(self.without_codex([self.replacement(0,1)])[0],'unreviewed')
+
+    def test_turning_the_stand_in_on_does_not_change_a_running_job(self):
+        def refuse(*_):self.cli('set','backup_review','on');raise models.Unavailable('Codex failed: Usage limit.')
+        with patch.object(models,'review',side_effect=refuse),patch.object(models,'backup_review') as backup:self.without_codex([self.replacement(0,1)],on='off')
+        backup.assert_not_called()
+
+    def test_a_stand_in_that_fails_or_writes_leaves_the_change_saved(self):
+        for step in (dict(crash=True),dict(verdict='APPROVE',files={'app.py':'x = 5\n'})):
+            self.setUp();self.assertEqual(self.without_codex([self.replacement(0,1)],step),('unreviewed',['codex','claude']))
+            self.assertIn('Usage limit.',self.job()['note'])
+
+    def test_the_stand_in_also_reviews_saved_changes_later(self):
+        self.without_codex([self.replacement(0,1)],on='off');self.cli('set','backup_review','on')
+        self.script([dict(verdict='APPROVE')],[dict(crash=True)]);self.db.execute('update jobs set updated=updated-7200');self.tick()
+        self.assertEqual(self.job()['status'],'awaiting')
+
     def test_attempts_are_limited(self):
         asked,edits,_=self.run_with([self.replacement(i,i+1) for i in range(5)],[(False,'x')]*5,[])
         self.assertEqual((len(asked),edits,self.job()['status']),(3,[],'held'))
@@ -381,6 +431,23 @@ class Intelligence(t.Case):
             with patch.object(intelligence,'generate',return_value=('ok',self.replacement(0,5),1)),patch.object(pipeline,'test',return_value=(True,'')),patch.object(models,'edit',return_value=dict(status='skip',title='',summary='No')) as claude:self.tick()
         self.assertEqual(claude.call_count,1,self.job()["note"])
 
+    def test_a_retry_corrects_what_the_failed_job_left(self):
+        for last,verdicts,told in ((False,[],'The tests failed.'),(True,['REVISE'],'Handle negatives')):
+            with self.subTest(told):
+                self.setUp()
+                self.run_with([self.replacement(0,1),self.replacement(1,2),self.replacement(2,3)],[(False,'secret log line')]*2+[(last,'secret log line')],verdicts)
+                self.assertEqual(self.job()['status'],'held');pipeline.tidy(self.db)
+                self.cli('retry',str(self.task()['id']))
+                asked,edits,_=self.run_with([self.replacement(3,4)],[(True,'')],['APPROVE'],['x = 4\n'])
+                sent=str(asked)+str(edits);self.assertIn(told,sent);self.assertNotIn('secret log line',str(asked))
+                self.assertEqual((self.job()['status'],self.db.execute('select count(*) from jobs').fetchone()[0]),('awaiting',2))
+                self.assertIn(b'+x = 4',(store.JOBS/str(self.job()['id'])/'change.patch').read_bytes())
+                self.tearDown()
+
+    def test_work_held_for_a_person_is_not_kept(self):
+        self.run_with([self.replacement(0,1)],[(True,'')],['HOLD']);pipeline.tidy(self.db)
+        self.assertEqual((self.job()['status'],self.db.execute('select count(*) from carry').fetchone()[0]),('held',0))
+
     def test_a_clashing_late_correction_keeps_the_reviewed_change(self):
         self.run_with([self.replacement(0,1)],[(True,'')],['APPROVE']);first=self.job()
         self.db.execute("update jobs set status='rejected',note='Handle negatives'");self.db.execute("update tasks set status='queued',next_at=0");self.db.execute('update carry set ready=2')
@@ -392,7 +459,7 @@ class Intelligence(t.Case):
 
     def test_routing(self):
         def level(title,body='',source='you',failures=0):return route.difficulty(dict(title=title,body=body,source=source),failures)
-        self.assertEqual([level('Fix typo'),level('Add it','x'*900),level('Redesign storage'),level('Fix typo',failures=1),level('Fix typo',failures=9)],[0,1,2,1,2])
+        self.assertEqual([level('Fix typo'),level('Add it','x'*1600),level('Redesign storage'),level('Fix typo',failures=1),level('Fix typo',failures=9)],[0,1,2,1,2])
         self.assertEqual([level(l+' / cycle 3',source='studio') for l,_ in studio.LENSES],[0,0,2,0,0,1,0,2,1,2,2])
         self.db.execute('delete from edit_log')
         picked=[route.choose(self.db,i,0) for i in range(100)]
@@ -404,7 +471,7 @@ class Intelligence(t.Case):
         self.assertIn('target 100%',self.cli('status'))
 
     def test_listed_folder_and_large_file(self):
-        big='\n'.join('filler_%d = 1'%i for i in range(4000))+'\ndef parse_colour(): pass\n'
+        big='\n'.join('filler_%d = 1'%i for i in range(9000))+'\ndef parse_colour(): pass\n'
         self.commit(self.repo_path,{'src/big.py':big.encode(),'src/other.py':b'a = 1\n','private/no.py':b'n = 1\n','src/.env.py':b'z = 1\n','tests/test_big.py':b'import big\n'})
         got=intelligence.excerpts(self.repo_path,['src/','tests/'],'Fix parse_colour')
         self.assertEqual(list(got),['src/big.py','tests/test_big.py','src/other.py'])
@@ -417,7 +484,7 @@ class Intelligence(t.Case):
 
     def test_several_edits_in_one_file(self):
         (self.repo_path/'app.py').write_text('a = 1\nb = 2\n')
-        def run(*edits):return intelligence.implement(self.db,'p',self.repo_path,dict(draft=json.dumps(dict(title='T',summary='S',edits=[dict(path='app.py',old=o,new=n) for o,n in edits])),_scope=(self.config['generation'],{'app.py':[1,'a = 1\nb = 2\n']})))[0]
+        def run(*edits):return intelligence.implement(self.db,'p',self.repo_path,dict(draft=json.dumps(dict(title='T',summary='S',edits=[dict(path='app.py',old=o,new=n) for o,n in edits])),_scope=(self.config['generation'],{'app.py':[1,'a = 1\nb = 2\n']},[])))[0]
         self.assertIsNone(run(('a = 1','a = 3'),('missing','x')));self.assertEqual((self.repo_path/'app.py').read_text(),'a = 1\nb = 2\n')
         self.assertIsNone(run(('a = 1\nb','c'),('b = 2','d')))
         (self.repo_path/'app.py').write_text('a = 1\nb = 2\nunseen\na = 1\n')      # the second a = 1 was not shown
@@ -425,9 +492,46 @@ class Intelligence(t.Case):
         (self.repo_path/'app.py').write_text('a = 1\nb = 2\n')
         (self.repo_path/'app.py').write_text('a\na\na\n')      # line 1 was not shown, and the match overlaps itself
         one=json.dumps(dict(title='T',summary='S',edits=[dict(path='app.py',old='a\na\n',new='b\n')]))
-        self.assertIsNone(intelligence.implement(self.db,'p',self.repo_path,dict(draft=one,_scope=(self.config['generation'],{'app.py':[2,'a\na\n']})))[0])
+        self.assertIsNone(intelligence.implement(self.db,'p',self.repo_path,dict(draft=one,_scope=(self.config['generation'],{'app.py':[2,'a\na\n']},[])))[0])
         (self.repo_path/'app.py').write_text('a = 1\nb = 2\n')
         self.assertTrue(run(('a = 1','a = 3'),('b = 2','b = 4')));self.assertEqual((self.repo_path/'app.py').read_text(),'a = 3\nb = 4\n')
+
+    def test_new_files_only_inside_listed_folders(self):
+        self.commit(self.repo_path,{'src/a.py':b'a = 1\n','src/hidden.py':b'h = 1\n','private/no.py':b'n = 1\n'})
+        (self.repo_path/'src/out').symlink_to(self.repo_path/'private')
+        def run(*edits):return intelligence.implement(self.db,'p',self.repo_path,dict(draft=json.dumps(dict(title='T',summary='S',edits=[dict(path=p,old=o,new=n) for p,o,n in edits])),_scope=(self.config['generation'],{'src/a.py':[1,'a = 1\n']},['src/'])))
+        for bad in ('private/new.py','src/../private/new.py','src/out/new.py','src/hidden.py','src/none/new.py','src/.new.py','src/new.sh','new.py','/tmp/new.py','src/'):
+            self.assertIsNone(run(('src/a.py','a = 1','a = 2'),(bad,'','n = 2\n'))[0],bad)
+        self.assertIsNone(run(('src/new.py','','n = 1\n'),('src/new.py','','n = 2\n'))[0]);self.assertIsNone(run(('src/new.py','',' '))[0])
+        self.assertIsNone(run(('src/new.py','','password = "abcdefghijklmnop"\n'))[0])
+        self.assertEqual(((self.repo_path/'src/a.py').read_text(),(self.repo_path/'src/new.py').exists(),(self.repo_path/'private/new.py').exists()),('a = 1\n',False,False))
+        self.assertTrue(run(('src/a.py','a = 1','a = 2'),('src/new.py','','n = 1\n'))[0])
+        self.assertEqual(((self.repo_path/'src/a.py').read_text(),(self.repo_path/'src/new.py').read_text()),('a = 2\n','n = 1\n'))
+
+    def test_a_slow_answer_survives_another_request(self):
+        cfg=dict(self.db.execute('select * from intelligence').fetchone() or {}) or dict(project='p',generation=self.config['generation'],quota=99)
+        calls=[]
+        def generate(kind,model,key,prompt):
+            calls.append(prompt)
+            if prompt=='slow':
+                with patch.object(intelligence.time,'time',return_value=t.time.time()+1200):self.assertEqual(intelligence.ask(self.db,cfg,2,'implement','quick',60),'quick')
+            return 'ok',prompt,5
+        with patch.dict(t.os.environ,dict(DEEPSEEK_API_KEY='dummy')),patch.object(intelligence,'generate',side_effect=generate):
+            self.assertEqual(intelligence.ask(self.db,cfg,1,'implement','slow',86400),'slow')
+        self.assertEqual(calls,['slow','quick'])
+
+    def test_a_correction_sees_its_own_files_and_errors(self):
+        self.commit(self.repo_path,{'src/a.py':b'colour = 1\n','src/b.py':b'colour = 2\n','private/no.py':b'n = 1\n'})
+        self.commit(self.repo_path,{'src/new.py':b'n = 1\n'})
+        self.cli('intelligence','p','--source','src/','--implement')
+        project=self.db.execute('select * from projects').fetchone(); prompts=[]
+        said='The tests failed:\nsrc/new.py:3: error: no such thing\nprivate/no.py:1: error: hidden\nsrc/a.py quoted\n  private line'
+        with patch.object(intelligence,'ROOM',2030),patch.object(intelligence,'ask',side_effect=lambda *a,**k:prompts.append(a[4]) or ''):
+            for correction in (False,True):intelligence.prepare(self.db,project,dict(source='you',title='Fix colour',body=''),self.repo_path,1,direct=True,correction=correction,feedback=said if correction else '')
+        self.assertNotIn('src/new.py',prompts[0].split('"files"')[1].split('"src/a.py"')[0])
+        sent=json.loads(prompts[1][prompts[1].index('{"task"'):])
+        self.assertEqual(next(iter(sent['files'])),'src/new.py')
+        self.assertEqual(sent['turned_down'],'The tests failed.\nsrc/new.py:3: error: no such thing')
 
     def test_deepseek_cannot_override_hold(self):
         self.direct_job([self.replacement(0,42)],verdict='HOLD')
@@ -436,7 +540,7 @@ class Intelligence(t.Case):
     def test_no_partial_or_escaped_edits(self):
         data=json.loads(self.replacement(0,1))
         data['edits'].append(dict(path='../outside.py',old='a',new='b'))
-        advice=dict(draft=json.dumps(data),_scope=(self.config['generation'],{'app.py':[1,'x = 0'],'other.py':[1,'a']}))
+        advice=dict(draft=json.dumps(data),_scope=(self.config['generation'],{'app.py':[1,'x = 0'],'other.py':[1,'a']},[]))
         self.assertIsNone(intelligence.implement(self.db,'p',self.repo_path,advice)[0])
         self.assertEqual((self.repo_path/'app.py').read_text(),'x = 0\n')
 

@@ -157,7 +157,7 @@ Every project gets one agent before any project gets a second. Agents on the sam
 
 There is no limit on AI use. Fleet keeps going until your provider plan refuses, or keeps billing you if you pay per use. Discovery also keeps running on a project that has nothing left to improve, so use `loop NAME GOAL --hours 6` to slow it down. Still in place: one correction round per job, three attempts after errors and a 30-minute timeout per call. A task that fails is retried after three and six more hours, so a plan limit that resets within that time does not lose it.
 
-If Codex cannot run, for example because its plan ran out, the tested change is saved as `unreviewed` and only the review is retried, every hour for up to eight days. Nothing ships without that review. Each saved change occupies one of the project's agents, so Claude is not spent on ever more work that cannot be reviewed. If the target branch moved, the change is put on the new version and tested again. `reject JOB "why"` drops a saved change.
+If Codex cannot run, for example because its plan ran out, the tested change is saved as `unreviewed` and only the review is retried, every hour for up to eight days. Nothing ships without a review. With `set backup_review on`, a separate read-only Claude session reviews changes that only DeepSeek wrote while Codex is away, and its approval ships them like Codex's would. Changes Claude worked on still wait for Codex. Codex is tried first every time, and the PR names the actual reviewer. This uses more of your Claude plan. It is off by default. Each saved change occupies one of the project's agents, so Claude is not spent on ever more work that cannot be reviewed. If the target branch moved, the change is put on the new version and tested again. `reject JOB "why"` drops a saved change.
 
     python3 fleet.py stop      # kill the current job and pause
     python3 fleet.py resume
@@ -167,6 +167,7 @@ If Codex cannot run, for example because its plan ran out, the tested change is 
     python3 fleet.py set low_effort on         # at most 8 agents from the next pass, off by default
     python3 fleet.py set jobs_per_tick 20      # change the normal maximum
     python3 fleet.py set agents_per_project 5  # more agents on one project
+    python3 fleet.py set tests_at_once 3       # with many agents and heavy tests, the others wait their turn, 0 means no limit
     python3 fleet.py set auto off              # ship nothing without me
 
 Claude edits with Opus and Codex reviews, both at medium effort. Change with `set claude_model`, `set claude_effort` or `set codex_effort`.
